@@ -1,0 +1,905 @@
+#!/usr/bin/env bash
+# visquad — Claude Code and Antigravity (agy) agents in tmux: they survive SSH drops and reboots, an orchestrator drives them all.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+visquad                       pick a session and attach (tmux menu)
+visquad new <dir> [name] [-t task|file] [-w] [-m model] [--agy]
+                              new agent (claude; with --agy the Antigravity CLI agy) in a directory; name defaults to the
+                              directory name, then -2, -3...
+                              -t: send the task as soon as the agent is up; -w: own git worktree
+                              <repo>/.claude/worktrees/<name>, branch wt/<name>; data/ and local settings are symlinks
+                              to the repo root, project memory is shared; -m: model (sonnet / one from agy models)
+visquad ls [--md [FILE]|--tsv]
+                              all Claude sessions (tmux, cli, desktop) and Antigravity sessions (tmux): tmux name, SendMessage /
+                              agy name, status, context, branch, directory, what it waits for; locks. --md prints a markdown
+                              table; with FILE it rewrites the block between <!-- visquad ls --> and <!-- /visquad ls --> in FILE
+visquad a <name>              attach to a session
+visquad send <name> <text>    type a message into the agent (+Enter)
+visquad read <name> [N]       last N lines of the agent's screen (default 60)
+visquad kill <name>           kill the session (and forget it: revive will not bring it back)
+visquad hook <work|wait|done|stop|end|agy-start|agy-work|agy-stop|agy-status>
+                              record agent status (called by Claude Code and Antigravity hooks)
+visquad auto [name|self] [on [tokens]|off]  auto-handoff: when the context fills up the agent writes a
+                              handoff, runs /clear itself and continues (default threshold 150000)
+visquad ctx [name|self]       how many tokens are in the agent's context now
+visquad park '<condition>' [sec]  (from inside an agent) handoff written -> /clear after this turn, wake up when
+                              the condition (shell, exit 0) holds; visquad unpark <name> cancels
+visquad revive [--parked]     after a reboot, bring back agents whose tmux sessions are gone, with their conversation
+                              (claude --resume / agy --resume); parked ones come back with their condition watcher
+visquad lock <name> [sec]     take a lock (waits up to sec, default 1800); visquad unlock <name> releases it
+visquad inbox [key]           inbox: an agent started by visquad new is stuck on a permission prompt or question (run under Monitor)
+visquad orch [--agy] [-m model] [--from <id|name>]  orchestrator in $VISQUAD_ORCH_DIR or the current directory: claude
+                              (session orch), with --agy Antigravity (orch-agy); --from feeds it the conversation of a
+                              previous Claude session (cli or desktop) as its first task
+visquad board                 board: task cards by column, who holds them, what blocks them
+visquad card add <id> -c '<command>' [-c ...] [-r repo] [-n id,id] [-p path,path] <task|file>
+                              add a card. -c is a done condition: a shell command, exit 0 = met; at least one is
+                              required. -n: cards it depends on (must be done), -p: repo paths it touches (two taken
+                              cards with nested paths cannot run together)
+visquad card run <id> [-w] [-m model] [--agy]  hand a ready card to a new agent (visquad new <repo> <id> -t ...)
+visquad card check <id>       run the conditions in the agent's directory (output in cards/<id>.log)
+visquad card <id> <todo|taken|review|done|failed> [result]   move a card; result = hash and a line. review only
+                              if the conditions pass in the agent's directory, done only if they pass in the repo (after merge)
+visquad card is <id> <status>  exit 0 if so (for visquad park); visquad card show <id> prints the whole card
+Detach without killing: Ctrl-b d
+
+Environment: VISQUAD_STATE (state dir, default ~/.cache/visquad), VISQUAD_NOTIFY (command run with a message when an
+unattended agent waits for a human), VISQUAD_HUMAN_SESSIONS (regex of sessions a human types in, default orch|orch-agy),
+VISQUAD_ORCH_DIR (orchestrator directory), VISQUAD_FORCE (let visquad send type into a human session).
+EOF
+}
+
+SELF=$(realpath "$0")
+STATE=${VISQUAD_STATE:-$HOME/.cache/visquad}
+AUTO="$STATE/auto"; HANDOFF="$STATE/handoff"; AGENTS="$STATE/agents"; TASKS="$STATE/task"; LOCKS="$STATE/locks"; CARDS="$STATE/cards"
+AGY="$STATE/agy"; SYSPROMPT="$STATE/sysprompt"
+SESS="$HOME/.claude/sessions"
+INBOX="$STATE/inbox"; PARENT="$STATE/parent"
+NOTIFY=${VISQUAD_NOTIFY:-}
+HUMAN=${VISQUAD_HUMAN_SESSIONS:-orch|orch-agy}
+LIMIT=150000  # Claude auto-compacts much later; a smaller context makes every turn cheaper
+# With SSH_CONNECTION/SSH_TTY set (a terminal over ssh, inherited by tmux) agy uses a file token store instead
+# of the keyring and asks to log in again. Locally the keyring is reachable over DBUS, so drop the ssh markers.
+AGY_RUN=(agy); [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && AGY_RUN=(env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY agy)
+
+has() { tmux has-session -t "=$1" 2>/dev/null; }
+
+# a session where a human types: never type into it, never park or /clear it
+human() { [[ $1 =~ ^($HUMAN)$ ]]; }
+
+attach() {
+  has "$1" || { echo "no session: $1" >&2; exit 1; }
+  if [ -n "${TMUX:-}" ]; then tmux switch-client -t "=$1"; else tmux attach -t "=$1"; fi
+}
+
+# tmux dislikes '.' and ':' in names
+clean() { printf '%s' "$1" | tr '.: ' '___'; }
+
+# self = the tmux session we were called from
+who() { if [ "${1:-self}" = self ]; then tmux display -p -t "${TMUX_PANE:?not in tmux}" '#S'; else printf '%s' "$1"; fi; }
+
+# pid of the claude process in a tmux session: Claude Code keeps ~/.claude/sessions/<pid>.json while alive
+cpid() {
+  local pid
+  for pid in $(tmux list-panes -t "=$1:" -F '#{pane_pid}' 2>/dev/null); do
+    for pid in $pid $(pgrep -P "$pid" 2>/dev/null || true); do
+      [ -f "$SESS/$pid.json" ] && { echo "$pid"; return 0; }
+    done
+  done
+  return 1
+}
+
+# pid of the agy process in a tmux session
+apid() {
+  local pid
+  for pid in $(tmux list-panes -t "=$1:" -F '#{pane_pid}' 2>/dev/null); do
+    for pid in $pid $(pgrep -P "$pid" 2>/dev/null || true); do
+      [ "$(ps -o comm= -p "$pid" 2>/dev/null | tr -d ' ')" = agy ] && { echo "$pid"; return 0; }
+    done
+  done
+  return 1
+}
+
+# agy session status: from the live statusLine JSON, otherwise from the hook status file
+agy_state() {
+  local st
+  if [ -f "$AGY/$1.json" ]; then
+    st=$(jq -r '.agent_state // empty' "$AGY/$1.json" 2>/dev/null || true)
+    case $st in
+      idle) echo idle; return ;;
+      reviewing) echo wait; return ;;
+      error) echo error; return ;;
+      ?*) echo busy; return ;;
+    esac
+  fi
+  case $(cat "$STATE/$1" 2>/dev/null || true) in
+    work) echo busy ;; wait) echo wait ;; *) echo idle ;;
+  esac
+}
+
+# current agy context tokens: from the statusLine JSON, otherwise from the transcript
+agy_tokens() {
+  local t tr
+  if [ -f "$AGY/$1.json" ]; then
+    t=$(jq -r '.context_window.current_usage | select(. != null) | (.input_tokens//0)+(.cache_read_input_tokens//0)+(.cache_creation_input_tokens//0)' "$AGY/$1.json" 2>/dev/null || true)
+    [ -n "$t" ] && { echo "$t"; return 0; }
+  fi
+  tr=$(transcript "$1") && tokens "$tr"
+}
+
+# --settings for agy: trust the working directory (+ --add-dir) without a dialog and send live status to visquad
+agy_settings() {
+  local dir=$1 cmd dirs=() a cur="$HOME/.gemini/antigravity-cli/settings.json"; shift
+  dirs=("$dir")
+  for a in "$@"; do [ "$a" = --add-dir ] || dirs+=("$a"); done
+  cmd="$(printf '%q' "$SELF") hook agy-status"
+  [ -n "${VISQUAD_STATE:-}" ] && cmd="VISQUAD_STATE=$(printf '%q' "$VISQUAD_STATE") $cmd"
+  jq -nc --arg cmd "$cmd" \
+    --argjson add "$(printf '%s\n' "${dirs[@]}" | jq -R . | jq -s .)" \
+    --argjson old "$([ -f "$cur" ] && jq '.trustedWorkspaces // []' "$cur" 2>/dev/null || echo '[]')" \
+    '{trustedWorkspaces: ($old + $add | unique), statusLine: {type: "command", command: $cmd, stack_with_default: true}}'
+}
+
+# transcript from a session json: projects/<cwd with / and . turned into ->/<sessionId>.jsonl
+tpath() {
+  local sid cwd
+  sid=$(jq -r .sessionId "$1"); cwd=$(jq -r .cwd "$1")
+  printf '%s/.claude/projects/%s/%s.jsonl' "$HOME" "$(printf '%s' "$cwd" | tr -c 'A-Za-z0-9\n' -)" "$sid"
+}
+transcript() {
+  local p s b
+  if p=$(cpid "$1"); then
+    p=$(tpath "$SESS/$p.json"); [ -f "$p" ] && echo "$p"
+  elif apid "$1" >/dev/null; then
+    s=$(sid "$1"); [ -n "$s" ] || return 1
+    b="$HOME/.gemini/antigravity-cli/brain/$s/.system_generated/logs"
+    for p in "$b/transcript.jsonl" "$b/transcript_full.jsonl"; do [ -f "$p" ] && { echo "$p"; return 0; }; done
+    return 1
+  else
+    return 1
+  fi
+}
+
+# context tokens = input of the last main-thread reply in the transcript (Claude and Antigravity)
+tokens() {
+  { tac "$1" || true; } | grep -m1 -E '"type":"(assistant|PLANNER_RESPONSE)"' \
+    | jq 'if .type == "PLANNER_RESPONSE" then (.input_tokens//0)+(.cache_read_tokens//0) else .message.usage | (.input_tokens//0)+(.cache_read_input_tokens//0)+(.cache_creation_input_tokens//0) end'
+}
+
+# wait until the agent is not mid-turn (two checks in a row), at most 30 min; otherwise /clear would land in the
+# middle of a turn started by someone else's message. Status comes from the Claude Code json / agy statusLine,
+# without them from the screen.
+# a turn is running on the screen (bottom line of Claude Code / agy)
+in_turn() { tmux capture-pane -p -t "=$1:" 2>/dev/null | grep -q 'esc to interrupt'; }
+
+idle() {
+  local i ok=0 p
+  for i in $(seq 30); do { cpid "$1" || apid "$1"; } >/dev/null && break; sleep 2; done  # agent just started
+  for i in $(seq 600); do
+    if p=$(cpid "$1"); then
+      # free: idle, or shell with no turn on screen (background shells survive /clear and keep the status)
+      case $(jq -r .status "$SESS/$p.json" 2>/dev/null) in
+        idle) ok=$((ok+1)) ;;
+        shell) if in_turn "$1"; then ok=0; else ok=$((ok+1)); fi ;;
+        *) ok=0 ;;
+      esac
+    elif apid "$1" >/dev/null; then
+      if [ "$(agy_state "$1")" = idle ]; then ok=$((ok+1)); else ok=0; fi
+    elif tmux capture-pane -p -t "=$1:" | grep -q 'esc to interrupt'; then ok=0; else ok=$((ok+1)); fi
+    [ $ok -ge 2 ] && return 0
+    sleep 3
+  done
+}
+
+# who is calling visquad: the nearest claude/agy ancestor — its tmux session if it has one, otherwise pid<number>
+caller() {
+  local p=$$ s c
+  while [ "${p:-1}" -gt 1 ]; do
+    if [ -f "$SESS/$p.json" ]; then
+      for s in $(tmux list-sessions -F '#S' 2>/dev/null); do [ "$(cpid "$s")" = "$p" ] && { echo "$s"; return 0; }; done
+      echo "pid$p"; return 0
+    fi
+    c=$(ps -o comm= -p "$p" 2>/dev/null | tr -d ' ')
+    if [ "$c" = agy ]; then
+      for s in $(tmux list-sessions -F '#S' 2>/dev/null); do [ "$(apid "$s")" = "$p" ] && { echo "$s"; return 0; }; done
+      echo "pid$p"; return 0
+    fi
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+  done
+  [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ] && { echo "agy-${ANTIGRAVITY_CONVERSATION_ID:0:8}"; return 0; }
+  return 1
+}
+
+# type text into the agent's window: bracketed paste, so multi-line text does not arrive in pieces;
+# a /command is typed — pasted it arrives as plain text — and Enter comes after the suggestion menu
+put() {
+  local n=$1; shift
+  # pane in tree-mode/copy-mode: the paste reaches the pty but Enter goes to the mode, so leave every mode first
+  tmux copy-mode -q -t "=$n:" 2>/dev/null || true
+  case "$*" in /*) tmux send-keys -t "=$n:" -l "$*"; sleep 1.5 ;;
+    *) printf '%s' "$*" | tmux load-buffer -b visquad - && tmux paste-buffer -p -d -b visquad -t "=$n:"; sleep 0.3 ;; esac
+  tmux send-keys -t "=$n:" Enter
+}
+
+# old handoffs are not lost: before /clear a copy goes to handoff/old, the last 20 per agent are kept
+keep() {
+  local ho="$HANDOFF/$1.md" d="$HANDOFF/old"
+  [ -f "$ho" ] || return 0
+  mkdir -p "$d"; cp "$ho" "$d/$1.$(date +%m%d-%H%M%S).md"
+  ls -t "$d/$1".*.md | tail -n +21 | xargs -r rm -f
+}
+
+# Stop hook (Claude and Antigravity): remember where the agent lives (for revive); past the threshold ask for a
+# handoff, after it — /clear
+stop() {
+  local mode=${1:-claude} in n lim tr tok ph ho p cwd cid active miss h bdec=block
+  [ "$mode" = agy ] && bdec=continue
+  stop_ok() { [ "$mode" = agy ] && echo '{}'; }
+  in=$(cat)
+  [ -n "${TMUX_PANE:-}" ] || { stop_ok; return 0; }
+  n=$(tmux display -p -t "$TMUX_PANE" '#S' 2>/dev/null) || { stop_ok; return 0; }
+  mkdir -p "$STATE" "$AGENTS"; printf 'done\n' > "$STATE/$n"
+  if [ "$mode" = agy ]; then
+    tr=$(jq -r '.transcriptPath // empty' <<<"$in")
+    cwd=$(jq -r '.cwd // empty' <<<"$in")
+    cid=$(jq -r '.conversationId // empty' <<<"$in")
+    active=$(jq -r '.continuationActive // false' <<<"$in")
+    [ -n "$cwd" ] && [ -n "$cid" ] && printf '%s\t%s\tagy\n' "$cwd" "$cid" > "$AGENTS/$n"
+  else
+    tr=$(jq -r '.transcript_path // empty' <<<"$in")
+    active=$(jq -r '.stop_hook_active // false' <<<"$in")
+    if [ -n "$tr" ]; then
+      cwd=$(jq -r '.cwd // empty' <<<"$in")
+      if p=$(cpid "$n"); then cwd=$(jq -r .cwd "$SESS/$p.json"); fi
+      printf '%s\t%s\n' "$cwd" "$(basename "$tr" .jsonl)" > "$AGENTS/$n"
+    fi
+  fi
+  # human sessions: on by default until visquad auto <name> off
+  if ! lim=$(cat "$AUTO/$n" 2>/dev/null); then
+    if human "$n"; then lim=$LIMIT; else stop_ok; return 0; fi
+  fi
+  [ "$lim" != off ] || { stop_ok; return 0; }
+  ph="$AUTO/$n.phase"; ho="$HANDOFF/$n.md"
+  if [ -f "$ph" ]; then
+    if [ "$ho" -nt "$ph" ]; then
+      # the handoff is checked by code: without any of the sections the new context starts blind; one retry
+      miss=$(for h in Goal Done 'In progress' Next; do grep -q "^## $h" "$ho" || printf '"## %s" ' "$h"; done)
+      if [ -n "$miss" ]; then
+        if [ -f "$AUTO/$n.retry" ]; then
+          rm -f "$ph" "$AUTO/$n.retry"; notify-send -a visquad "$n: handoff lacks $miss- /clear cancelled" 2>/dev/null || true; stop_ok; return 0
+        fi
+        touch "$AUTO/$n.retry"
+        jq -n --arg d "$bdec" --arg r "Auto-handoff (visquad auto): $ho lacks the sections $miss. Add them (## Goal, ## Done, ## In progress, ## Next) and end the turn with the line \"handoff ready\"." '{decision:$d,reason:$r}'
+        return 0
+      fi
+      rm -f "$ph" "$AUTO/$n.retry"
+      setsid -f "$SELF" _clear "$n" >/dev/null 2>&1
+    elif [ "$active" = true ]; then
+      rm -f "$ph"; notify-send -a visquad "$n: handoff not written, /clear cancelled" 2>/dev/null || true
+    fi
+    stop_ok; return 0
+  fi
+  # a clear is already pending — do not ask for a handoff again
+  mkdir -p "$AUTO"; flock -n "$AUTO/$n.lock" true || { stop_ok; return 0; }
+  if [ -f "$tr" ]; then tok=$(tokens "$tr" 2>/dev/null || true)
+  elif [ "$mode" = agy ]; then tok=$(agy_tokens "$n" 2>/dev/null || true)
+  else tok=; fi
+  [ -n "${tok:-}" ] && [ "$tok" -ge "$lim" ] || { stop_ok; return 0; }
+  mkdir -p "$HANDOFF"; touch "$ph"
+  # a handoff was written recently (the clear failed or a new message came in) — do not rewrite it
+  if [ -f "$ho" ] && [ $(( $(date +%s) - $(stat -c %Y "$ho") )) -lt 1800 ]; then
+    jq -n --arg d "$bdec" --arg r "Auto-handoff (visquad auto): $tok tokens. $ho is fresh - do not rewrite it. Append one or two lines on what changed since it was written (or the line \"no changes\") and end the turn with the line \"handoff ready\"." '{decision:$d,reason:$r}'
+    return 0
+  fi
+  jq -n --arg d "$bdec" --arg r "Auto-handoff (visquad auto): $tok tokens in context, threshold $lim. Do not continue the task now. Overwrite $ho with a handoff to yourself, with exactly these sections: ## Goal - the goal and the user's rules (verbatim where it matters); ## Done - commits, hashes; ## In progress - background jobs with IDs/PIDs and where their output goes, who and what you are waiting for (agents, subscriptions, questions to the user); ## Next - the next step. Then end the turn with the line \"handoff ready\". After that the context is cleared and you continue from this file." '{decision:$d,reason:$r}'
+}
+
+# auto-clear after a handoff: one per agent (flock) — two in parallel typed /clear/clear, it went out as text,
+# the clear failed and spawned more; the message is sent only if /clear changed the sessionId
+autoclear() {
+  local n=$1 ho="$HANDOFF/$1.md" s0 s1 i
+  exec 9>"$AUTO/$n.lock"; flock -n 9 || exit 0
+  sleep 3; idle "$n"; keep "$n"
+  s0=$(sid "$n"); put "$n" /clear
+  for i in $(seq 10); do sleep 1; s1=$(sid "$n"); [ -n "$s1" ] && [ "$s1" != "$s0" ] && break; done
+  if [ -z "$s1" ] || [ "$s1" = "$s0" ]; then
+    notify-send -a visquad "$n: /clear did not work, auto-clear cancelled" 2>/dev/null || true; exit 0
+  fi
+  idle "$n"
+  put "$n" "Context cleared automatically (visquad auto). Read $ho - it is a handoff from yourself - and continue where you stopped. Background jobs and notification subscriptions of the previous context will no longer wake you: check them yourself from what is written there."
+}
+sid() {
+  local p s
+  if p=$(cpid "$1"); then jq -r .sessionId "$SESS/$p.json"
+  elif apid "$1" >/dev/null; then
+    s=$(jq -r '.conversation_id // empty' "$AGY/$1.json" 2>/dev/null || true)
+    [ -n "$s" ] || s=$(cut -f2 "$AGENTS/$1" 2>/dev/null || true)
+    [ -n "$s" ] && echo "$s"
+  fi
+}
+
+# before a long wait: the handoff is already written; after this turn — /clear, then every N s check the
+# condition (shell, exit 0 = ready) and wake up. The prompt cache would have expired during hours of waiting anyway.
+park() {
+  local n cond int ho
+  n=$(who self); cond=${1:?condition}; int=${2:-300}; ho="$HANDOFF/$n.md"
+  # a human works in these sessions: /clear would wipe their chat for hours of waiting
+  if human "$n"; then echo "$n: park is only for background agents; wait as usual here" >&2; exit 1; fi
+  [ -f "$ho" ] && [ $(( $(date +%s) - $(stat -c %Y "$ho") )) -lt 900 ] \
+    || { echo "write the handoff to $ho first (at most 15 min old)" >&2; exit 1; }
+  mkdir -p "$AUTO"; printf '%s\n' "$cond" > "$AUTO/$n.park"; echo "$int" > "$AUTO/$n.int"
+  setsid -f "$SELF" _watch "$n" "$int" "$(date +%s)" >/dev/null 2>&1
+  echo "$n: /clear after this turn, then checking \"$cond\" every $int s"
+}
+
+# park watcher: t0 > 0 — first wait for the end of the turn and /clear (t0 = 0 after revive: claude is fresh
+# anyway). The condition is read from a file, not argv: otherwise `pgrep -f <condition>` finds this very process.
+watch_park() {
+  local n=$1 int=$2 t0=$3 pk="$AUTO/$1.park" st="$STATE/$1" cond
+  echo $$ > "$AUTO/$n.watch"; cond=$(cat "$pk")
+  if [ "$t0" != 0 ]; then
+    # end of the current turn: the Stop hook writes done; without the hook — at most 10 min
+    until { [ "$(cat "$st" 2>/dev/null)" = done ] && [ "$(stat -c %Y "$st")" -ge "$t0" ]; } || [ $(( $(date +%s) - t0 )) -gt 600 ]; do sleep 2; done
+    idle "$n"; keep "$n"; put "$n" /clear
+  fi
+  until bash "$pk" >/dev/null 2>&1; do sleep "$int"; [ -f "$pk" ] || { rm -f "$AUTO/$n.watch"; exit 0; }; done
+  rm -f "$pk" "$AUTO/$n.int" "$AUTO/$n.watch"
+  idle "$n"
+  put "$n" "Wait is over (visquad park): \"$cond\" holds. Read $HANDOFF/$n.md - a handoff from yourself - and continue."
+}
+
+watching() { [ -f "$AUTO/$1.watch" ] && kill -0 "$(cat "$AUTO/$1.watch")" 2>/dev/null; }
+
+# Gemini 5-hour quota used (%) from a fresh (<=5 min) statusLine cache; no extra PTY is started
+agy_usage_pct() {
+  local f now p
+  now=$(date +%s)
+  for f in "$AGY"/*.json; do
+    [ -f "$f" ] && [ $(( now - $(stat -c %Y "$f") )) -le 300 ] || continue
+    p=$(jq -r '.quota["gemini-5h"].remaining_fraction | select(. != null) | (1 - .) * 100 | round' "$f" 2>/dev/null || true)
+    [ -n "$p" ] && { echo "$p"; return 0; }
+  done
+}
+
+mangle() { printf '%s' "$1" | tr -c 'A-Za-z0-9\n' -; }  # path -> Claude Code project directory name
+
+# own git worktree: <repo>/.claude/worktrees/<name>, branch wt/<name> from HEAD. What is not in git (an untracked
+# data/ directory, local settings with hooks, local rules) is symlinked to the root; project memory is shared.
+worktree() {
+  local top=$1 name=$2 wt p mem
+  wt="$top/.claude/worktrees/$name"
+  git -C "$top" worktree add -q -b "wt/$name" "$wt" HEAD >&2 || { echo "visquad new -w: cannot create worktree $wt (branch wt/$name already exists?)" >&2; return 1; }
+  for p in data .claude/settings.local.json CLAUDE.local.md; do
+    if [ -e "$top/$p" ] && [ ! -e "$wt/$p" ]; then
+      mkdir -p "$(dirname "$wt/$p")"; ln -s "$top/$p" "$wt/$p"
+      # a symlink is a file: "/data/" does not hide it and git add -A would commit it. With an exclude entry
+      # git worktree remove still works (it deletes the link and leaves the root's data/ alone)
+      git -C "$wt" check-ignore -q "$p" || echo "/$p" >> "$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+    fi
+  done
+  mem="$HOME/.claude/projects/$(mangle "$top")/memory" p="$HOME/.claude/projects/$(mangle "$wt")"
+  if [ -d "$mem" ] && [ ! -e "$p/memory" ]; then mkdir -p "$p"; ln -s "$(realpath "$mem")" "$p/memory"; fi
+  echo "$wt"
+}
+
+# --add-dir for the worktree's symlinked directories (data/ -> repo root): without them Claude asks permission for
+# every read through the link ("resolves through a symlink ... outside the allowed working directories") and stalls
+adddirs() {
+  local p
+  for p in "$1"/data; do [ -L "$p" ] && [ -d "$p" ] && printf -- '--add-dir\n%s\n' "$(realpath "$p")"; done
+  return 0
+}
+
+new() {
+  local dir base= name i=2 task= wt= model= backend=claude text p cmd
+  dir=$(realpath "${1:?need a directory}"); shift
+  if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then base=$1; shift; fi
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -t) task=${2:?-t: task or file}; shift 2 ;;
+      -w) wt=1; shift ;;
+      -m) model=${2:?-m: model}; shift 2 ;;
+      --agy) backend=agy; shift ;;
+      *) echo "visquad new: unknown argument $1" >&2; exit 1 ;;
+    esac
+  done
+  [ -d "$dir" ] || { echo "no directory: $dir" >&2; exit 1; }
+  [ "$backend" != agy ] || command -v agy >/dev/null 2>&1 || { echo "visquad new --agy: no agy in PATH" >&2; exit 1; }
+  base=$(clean "${base:-$(basename "$dir")}"); name=$base
+  while has "$name"; do name="$base-$i"; i=$((i+1)); done
+  # warn, do not forbid: whoever starts the agent decides
+  if [ "$backend" = agy ]; then
+    p=$(agy_usage_pct)
+    [ -n "$p" ] && [ "${p%.*}" -ge 80 ] && echo "warning: the 5-hour quota window is $p % used" >&2
+  fi
+  if [ -n "$wt" ]; then
+    p=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || { echo "visquad new -w: $dir is not in git" >&2; exit 1; }
+    dir=$(worktree "$(realpath "$p")" "$name") || exit 1
+    echo "worktree $dir, branch wt/$name" >&2
+  fi
+  mapfile -t p < <(adddirs "$dir")
+  if [ "$backend" = agy ]; then
+    mkdir -p "$AGY" "$AGENTS"; rm -f "$AGY/$name.json"
+    cmd=("${AGY_RUN[@]}"); [ -n "$model" ] && cmd+=(--model "$model")
+    cmd+=("${p[@]}" --settings "$(agy_settings "$dir" "${p[@]}")")
+    tmux new-session -d -s "$name" -c "$dir" "${cmd[@]}"
+    printf '%s\t\tagy\n' "$dir" > "$AGENTS/$name"
+  else
+    cmd=(claude); [ -n "$model" ] && cmd+=(--model "$model")
+    cmd+=("${p[@]}")
+    tmux new-session -d -s "$name" -c "$dir" "${cmd[@]}"
+  fi
+  # the starter learns when the agent stops on a permission prompt or question (visquad hook wait -> visquad inbox)
+  p=$(caller) && { mkdir -p "$PARENT"; echo "$p" > "$PARENT/$name"; }
+  mkdir -p "$AUTO"; echo "$LIMIT" > "$AUTO/$name"
+  echo "$name"
+  [ -n "$task" ] || return 0
+  if [ -f "$task" ]; then text=$(cat "$task"); else text=$task; fi
+  mkdir -p "$TASKS"; printf '%s\n' "$text" | head -1 | cut -c1-120 > "$TASKS/$name"
+  firstmsg "$name" "$backend" "$text"
+}
+
+# wait for the agent to come up and type its first message
+firstmsg() {
+  local name=$1 backend=$2 text=$3 i
+  if [ "$backend" = agy ]; then
+    for i in $(seq 30); do [ -f "$AGY/$name.json" ] && [ "$(agy_state "$name")" = idle ] && break; sleep 2; done
+    apid "$name" >/dev/null || { echo "$name: agy did not come up within a minute - task not sent: visquad a $name" >&2; exit 1; }
+    sleep 1; idle "$name"; put "$name" "$text"
+  else
+    for i in $(seq 30); do cpid "$name" >/dev/null && break; sleep 2; done
+    cpid "$name" >/dev/null || { echo "$name: claude did not come up within a minute (folder trust prompt?) - task not sent: visquad a $name" >&2; exit 1; }
+    sleep 2; idle "$name"; put "$name" "$text"
+  fi
+  echo "$name: task sent"
+}
+
+# conversation of a Claude session (cli or desktop) by id, id prefix or name -> message text without tool calls
+chat_log() {
+  local q=$1 id f
+  id=$(jq -r --arg q "$q" 'select(.sessionId == $q or (.sessionId | startswith($q)) or .name == $q) | .sessionId' "$SESS"/*.json 2>/dev/null | head -1)
+  for f in "$HOME"/.claude/projects/*/"${id:-$q}"*.jsonl; do [ -f "$f" ] && break; done
+  [ -f "$f" ] || { echo "visquad orch --from: no conversation \"$q\" (id, id prefix or name from visquad ls)" >&2; return 1; }
+  jq -r 'select(.type=="user" or .type=="assistant") | .type as $r
+    | (.message.content | if type=="string" then . else (map(select(.type=="text").text) | join("\n")) end)
+    | select(length > 0) | "## \($r)\n\(.)\n"' "$f"
+}
+
+# all live Claude Code sessions + Antigravity (agy) tmux sessions + other tmux sessions: TSV
+# shortcut: non-tmux agy CLI sessions are not listed in visquad ls (agy has no per-PID session registry)
+rows() {
+  local f p name st tm cwd ctx br park tr t md mlabel acwd seen=" "
+  for f in "$SESS"/*.json; do
+    [ -f "$f" ] || continue
+    p=$(basename "$f" .json); kill -0 "$p" 2>/dev/null || continue
+    IFS=$'\t' read -r name st tm cwd < <(jq -r '[.name // "-", .status // "-", .tmux // "-", .cwd // "-"] | @tsv' "$f" 2>/dev/null) || continue
+    sn=${tm%%:*}; [ -n "$sn" ] || sn=-
+    [ "$sn" != - ] && seen="$seen$sn "
+    # waiting for a human: the Notification hook wrote wait while Claude considers itself idle
+    [ "$sn" != - ] && [ "$st" = idle ] && [ "$(cat "$STATE/$sn" 2>/dev/null)" = wait ] && st=wait
+    # a background shell with no turn on screen: the agent is free
+    [ "$sn" != - ] && [ "$st" = shell ] && ! in_turn "$sn" && st='idle·shell'
+    tr=$(tpath "$f"); ctx=-; if [ -f "$tr" ]; then t=$(tokens "$tr" 2>/dev/null || true); ctx=$(( ${t:-0} / 1000 ))k; fi
+    br=$(git -C "$cwd" branch --show-current 2>/dev/null || true)
+    park=; [ "$sn" != - ] && [ -f "$AUTO/$sn.park" ] && park="waits: $(cat "$AUTO/$sn.park")"
+    [ -z "$park" ] && [ "$sn" != - ] && [ -f "$TASKS/$sn" ] && park="task: $(cat "$TASKS/$sn")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sn" "$name" "$st" "$ctx" "${br:--}" "${cwd/#$HOME/\~}" "${park:--}"
+  done
+  tmux ls -F '#{session_name}	#{pane_current_path}' 2>/dev/null | while IFS=$'\t' read -r sn cwd; do
+    case "$seen" in *" $sn "*) continue ;; esac
+    if apid "$sn" >/dev/null; then
+      md=$(jq -r '.model.display_name // .model.id // empty' "$AGY/$sn.json" 2>/dev/null || true)
+      mlabel=${md:+agy · $md}; mlabel=${mlabel:-agy}
+      st=$(agy_state "$sn")
+      acwd=$(jq -r '.cwd // empty' "$AGY/$sn.json" 2>/dev/null || true); [ -n "$acwd" ] && cwd=$acwd
+      ctx=-; if t=$(agy_tokens "$sn" 2>/dev/null) && [ -n "$t" ]; then ctx=$(( t / 1000 ))k; fi
+      br=$(git -C "$cwd" branch --show-current 2>/dev/null || true)
+      park=; [ -f "$AUTO/$sn.park" ] && park="waits: $(cat "$AUTO/$sn.park")"
+      [ -z "$park" ] && [ -f "$TASKS/$sn" ] && park="task: $(cat "$TASKS/$sn")"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sn" "$mlabel" "$st" "$ctx" "${br:--}" "${cwd/#$HOME/\~}" "${park:--}"
+    else
+      printf '%s\t-\tno agent\t-\t-\t%s\t-\n' "$sn" "${cwd/#$HOME/\~}"
+    fi
+  done || true
+}
+
+locks() {
+  local d
+  for d in "$LOCKS"/*/; do [ -d "$d" ] || continue; printf 'lock %s: %s\n' "$(basename "$d")" "$(tr '\t' ' ' < "$d/owner" 2>/dev/null)"; done
+}
+
+ls_() {
+  local file=${2:-} block
+  # for scripts: rows as they are, locks as lines starting with #
+  if [ "${1:-}" = --tsv ]; then rows; locks | sed 's/^/#/'; return; fi
+  if [ "${1:-}" != --md ]; then
+    { printf 'SESSION\tNAME (SendMessage)\tSTATUS\tCONTEXT\tBRANCH\tDIR\tWAITS / TASK\n'; rows | sort -t$'\t' -k3,3 -k1,1; } | column -t -s $'\t'
+    locks; return
+  fi
+  # into a coordination file — only sessions of its repository (symlinked paths resolved too)
+  local top=
+  [ -n "$file" ] && top=$(git -C "$(dirname "$(realpath "$file")")" rev-parse --show-toplevel 2>/dev/null || true)
+  block=$( printf '<!-- visquad ls -->\n_Sessions at %s (`visquad ls --md`)._\n\n| tmux | name | status | context | branch | dir | waits / task |\n|---|---|---|---|---|---|---|\n' "$(date '+%F %H:%M')"
+    rows | while IFS= read -r l; do
+      [ -z "$top" ] && { printf '%s\n' "$l"; continue; }
+      d=$(cut -f6 <<<"$l"); d=$(realpath -q "${d/#\~/$HOME}" || true)
+      case "$d/" in "$top"/*) printf '%s\n' "$l" ;; esac
+    done | sed 's/|/\\|/g; s/\t/ | /g; s/^/| /; s/$/ |/'
+    locks | sed 's/^/\n/'
+    printf '<!-- /visquad ls -->' )
+  [ -n "$file" ] || { printf '%s\n' "$block"; return; }
+  [ -f "$file" ] || { echo "no file: $file" >&2; exit 1; }
+  if grep -q '^<!-- visquad ls -->' "$file"; then
+    BLOCK=$block perl -0pi -e 's/^<!-- visquad ls -->.*?<!-- \/visquad ls -->/$ENV{BLOCK}/ms' "$file"
+  else
+    printf '\n%s\n' "$block" >> "$file"
+  fi
+  echo "$file: sessions block updated"
+}
+
+# who is calling: the tmux session name or the Claude Code / agy session name up the process tree; and its pid
+me() {
+  local p=$$ i c
+  for i in $(seq 12); do
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); [ -n "$p" ] && [ "$p" != 1 ] || break
+    if [ -f "$SESS/$p.json" ]; then printf '%s\t%s' "$( { [ -n "${TMUX_PANE:-}" ] && tmux display -p -t "$TMUX_PANE" '#S'; } 2>/dev/null || jq -r '.name // "?"' "$SESS/$p.json")" "$p"; return; fi
+    c=$(ps -o comm= -p "$p" 2>/dev/null | tr -d ' ')
+    if [ "$c" = agy ]; then printf '%s\t%s' "$( { [ -n "${TMUX_PANE:-}" ] && tmux display -p -t "$TMUX_PANE" '#S'; } 2>/dev/null || echo agy)" "$p"; return; fi
+  done
+  printf '%s\t%s' "${USER}" "$PPID"
+}
+
+lock() {
+  local n=${1:?lock name} w=${2:-1800} t0 h hp
+  mkdir -p "$LOCKS"; t0=$(date +%s)
+  until mkdir "$LOCKS/$n" 2>/dev/null; do
+    h= hp=; IFS=$'\t' read -r h hp _ 2>/dev/null < "$LOCKS/$n/owner" || true
+    # the holder died without releasing the lock
+    if [ -n "${hp:-}" ] && ! kill -0 "$hp" 2>/dev/null; then echo "lock $n: holder $h (pid $hp) is dead - releasing" >&2; rm -rf "$LOCKS/$n"; continue; fi
+    [ $(( $(date +%s) - t0 )) -lt "$w" ] || { echo "lock $n held by ${h:-?} since $(stat -c %y "$LOCKS/$n" | cut -c1-16) - gave up waiting" >&2; exit 1; }
+    sleep 5
+  done
+  printf '%s\t%s\n' "$(me)" "$(date '+%F %T')" > "$LOCKS/$n/owner"
+  echo "lock $n taken; release it: visquad unlock $n"
+}
+
+# board card: cards/<id>.md, a "key: value" header up to the --- line, the task text below
+cf() { printf '%s/%s.md' "$CARDS" "$1"; }
+field() { sed -n "/^---\$/q; s/^$2: //p" "$(cf "$1")" 2>/dev/null || true; }
+setf() { K=$2 V=${3//$'\n'/ } perl -pi -e 'if (!$h) { $h = /^---$/; s/^\Q$ENV{K}\E: .*/$ENV{K}: $ENV{V}/ }' "$(cf "$1")"; }
+text_of() { sed '1,/^---$/d' "$(cf "$1")"; }
+
+# what blocks taking a card; empty = ready
+# shortcut: paths are compared as prefixes, not globs; a card without -p overlaps with nothing
+blocker() {
+  local id=$1 n f t u repo
+  for n in $(field "$id" needs); do [ "$(field "$n" status)" = done ] || echo "needs $n"; done
+  repo=$(field "$id" repo)
+  for f in "$CARDS"/*.md; do
+    n=$(basename "$f" .md); [ "$n" != "$id" ] || continue
+    case $(field "$n" status) in taken|review) ;; *) continue ;; esac
+    [ "$(field "$n" repo)" = "$repo" ] || continue
+    for t in $(field "$id" touches); do for u in $(field "$n" touches); do
+      case "$t/" in "$u/"*) echo "$t held by $n" ;; *) case "$u/" in "$t/"*) echo "$t held by $n" ;; esac ;; esac
+    done; done
+  done
+}
+
+card_add() {
+  local id=${1:?visquad card add <id> ...} repo=. needs= touches= text n c; local -a cs=(); shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -c) c=${2:?-c: command}; [[ $c != *$'\n'* ]] || { echo "-c: a single line (put long ones in a script)" >&2; exit 1; }; cs+=("$c"); shift 2 ;;
+      -r) repo=${2:?-r: repo}; shift 2 ;; -n) needs=${2:?-n: id}; shift 2 ;; -p) touches=${2:?-p: paths}; shift 2 ;; *) break ;;
+    esac
+  done
+  text=${1:?task text or file}; [ -f "$text" ] && text=$(cat "$text")
+  [ ${#cs[@]} -gt 0 ] || { echo "a done condition is required: -c '<command, exit 0 = met>'" >&2; exit 1; }
+  id=$(clean "$id"); repo=$(realpath "$repo"); mkdir -p "$CARDS"
+  [ -d "$repo" ] || { echo "no directory: $repo" >&2; exit 1; }
+  [ ! -e "$(cf "$id")" ] || { echo "card $id already exists" >&2; exit 1; }
+  for n in ${needs//,/ }; do [ -f "$(cf "$n")" ] || { echo "no card $n" >&2; exit 1; }; done
+  { printf 'status: todo\nrepo: %s\ndir: -\nneeds: %s\ntouches: %s\nowner: -\nresult: -\n' "$repo" "${needs//,/ }" "${touches//,/ }"
+    printf 'check: %s\n' "${cs[@]}"; printf -- '---\n%s\n' "$text"; } > "$(cf "$id")"
+  echo "$id"
+}
+
+# the agent's directory: its worktree (or the repo, if without -w / taken by hand)
+cdir() { local d; d=$(field "$1" dir); [ "$d" != - ] && [ -n "$d" ] || d=$(field "$1" repo); printf '%s' "$d"; }
+
+# done conditions (check: lines) in directory $2; command output goes to cards/<id>.log; 1 if any failed
+checks() {
+  local id=$1 d=$2 c ok=0 bad=0 log="$CARDS/$1.log"
+  [ -d "$d" ] || { echo "$id: no directory $d" >&2; return 1; }
+  : > "$log"
+  while IFS= read -r c; do
+    printf '$ %s\n' "$c" >> "$log"
+    if (cd "$d" && bash -c "$c") >> "$log" 2>&1 </dev/null; then ok=$((ok+1)); echo "  ok    $c"; else bad=$((bad+1)); echo "  FAIL  $c"; fi
+  done < <(field "$id" check)
+  echo "$id: $ok of $((ok+bad)) conditions met in $d (output: $log)"
+  [ $bad = 0 ]
+}
+
+card_set() {
+  local id=${1:?visquad card <id> <status> [result]} s=${2:?status}
+  [ -f "$(cf "$id")" ] || { echo "no card $id" >&2; exit 1; }
+  case $s in
+    review) checks "$id" "$(cdir "$id")" || { echo "$id: not review - conditions not met" >&2; exit 1; } ;;
+    done)   checks "$id" "$(field "$id" repo)" || { echo "$id: not done - conditions not met in the repo (merged?)" >&2; exit 1; } ;;
+    todo|taken|failed) ;;
+    *) echo "status: todo|taken|review|done|failed" >&2; exit 1 ;;
+  esac
+  setf "$id" status "$s"; [ -z "${3:-}" ] || setf "$id" result "$3"
+  echo "$id: $s"
+}
+
+# the orchestrator hands out cards: a new agent named after the card takes it
+card_run() {
+  local id=${1:?visquad card run <id>} out b o; shift
+  [ -f "$(cf "$id")" ] || { echo "no card $id" >&2; exit 1; }
+  [ "$(field "$id" status)" = todo ] || { echo "$id is already $(field "$id" status)" >&2; exit 1; }
+  b=$(blocker "$id"); [ -z "$b" ] || { echo "$id is not ready: $b" >&2; exit 1; }
+  setf "$id" status taken
+  if out=$(new "$(field "$id" repo)" "$id" "$@" -t "card $id: $(text_of "$id")
+
+This is an visquad board card ($(cf "$id")). It is done when all of these commands pass (exit 0) in your directory:
+$(field "$id" check | sed 's/^/  $ /')
+Check with: visquad card check $id. Then visquad card $id review '<commit hash and a summary line>' - it is refused unless the conditions pass.
+Do not change the conditions; if a condition is wrong or the task is impossible - visquad card $id failed '<why>'."); then
+    o=$(head -1 <<<"$out"); setf "$id" owner "$o"; printf '%s\n' "$out"
+    case " $* " in *" -w "*) setf "$id" dir "$(git -C "$(field "$id" repo)" rev-parse --show-toplevel)/.claude/worktrees/$o" ;; esac
+  elif [ -n "$out" ]; then
+    setf "$id" owner "$(head -1 <<<"$out")"; echo "$id: agent $(head -1 <<<"$out") is up but did not get the task" >&2; exit 1
+  else
+    setf "$id" status todo; exit 1
+  fi
+}
+
+board() {
+  local f id s info o
+  ls "$CARDS"/*.md >/dev/null 2>&1 || { echo "no cards: visquad card add <id> <task>"; return; }
+  for s in taken review todo failed done; do
+    for f in "$CARDS"/*.md; do
+      id=$(basename "$f" .md); [ "$(field "$id" status)" = "$s" ] || continue
+      case $s in
+        todo)  info=$(blocker "$id" | paste -sd ';' -); info=${info:-ready} ;;
+        taken) o=$(field "$id" owner)
+               if has "$o"; then case $(cat "$STATE/$o" 2>/dev/null) in work) info="$o working" ;; wait) info="$o waiting for a human" ;; *) info="$o idle" ;; esac
+               else info="$o: no session"; fi ;;
+        *)     info=$(field "$id" result) ;;
+      esac
+      printf '%s\t%s\t%s\t%s\n' "$s" "$id" "$info" "$(text_of "$id" | head -1 | cut -c1-70)"
+    done
+  done | column -t -s $'\t'
+}
+
+# after a reboot: tmux sessions are gone, agent records (Stop hook / statusLine) remain
+revive() {
+  local f n cwd sid backend only=${1:-} pk ad cmd
+  for f in "$AGENTS"/*; do
+    [ -f "$f" ] || continue
+    n=$(basename "$f"); has "$n" && continue
+    pk="$AUTO/$n.park"
+    [ "$only" = --parked ] && [ ! -f "$pk" ] && continue
+    backend=claude
+    IFS=$'\t' read -r cwd sid backend < "$f"
+    backend=${backend:-claude}
+    [ -d "$cwd" ] || { echo "$n: no directory $cwd - skipping" >&2; continue; }
+    mapfile -t ad < <(adddirs "$cwd")
+    if [ "$backend" = agy ]; then
+      command -v agy >/dev/null 2>&1 || { echo "$n: no agy in PATH - skipping" >&2; continue; }
+      mkdir -p "$AGY"; rm -f "$AGY/$n.json"
+      if [ -f "$pk" ]; then
+        cmd=("${AGY_RUN[@]}" "${ad[@]}" --settings "$(agy_settings "$cwd" "${ad[@]}")")
+        tmux new-session -d -s "$n" -c "$cwd" "${cmd[@]}"
+        watching "$n" || setsid -f "$SELF" _watch "$n" "$(cat "$AUTO/$n.int" 2>/dev/null || echo 300)" 0 >/dev/null 2>&1
+        echo "$n: revived (agy), waiting for \"$(cat "$pk")\""
+      else
+        cmd=("${AGY_RUN[@]}"); [ -n "$sid" ] && cmd+=(--resume "$sid")
+        cmd+=("${ad[@]}" --settings "$(agy_settings "$cwd" "${ad[@]}")")
+        tmux new-session -d -s "$n" -c "$cwd" "${cmd[@]}"
+        echo "$n: revived (agy)${sid:+ with conversation $sid}"
+      fi
+    elif [ -f "$pk" ]; then
+      # a parked agent starts with a clean context anyway: everything it needs is in the handoff
+      tmux new-session -d -s "$n" -c "$cwd" claude "${ad[@]}"
+      watching "$n" || setsid -f "$SELF" _watch "$n" "$(cat "$AUTO/$n.int" 2>/dev/null || echo 300)" 0 >/dev/null 2>&1
+      echo "$n: revived, waiting for \"$(cat "$pk")\""
+    else
+      tmux new-session -d -s "$n" -c "$cwd" claude --resume "$sid" "${ad[@]}"
+      echo "$n: revived with conversation $sid"
+    fi
+  done
+}
+
+# notify the parent (visquad inbox + tmux) and run VISQUAD_NOTIFY if the agent stopped on a permission prompt / question
+wait_alert() {
+  local n=$1 raw=$2 par line nf
+  if [ -f "$PARENT/$n" ]; then
+    par=$(cat "$PARENT/$n"); mkdir -p "$INBOX"
+    line="visquad: agent $n is waiting for an answer - ${raw:0:300}. Screen: visquad read $n; answer: tmux send-keys -t $n <key>"
+    printf '%s %s\n' "$(date +%T)" "$line" >> "$INBOX/$par"
+    case $par in pid*|agy-*) ;; *) has "$par" && put "$par" "$line" ;; esac
+  fi
+  # VISQUAD_NOTIFY: only when nobody is looking at the agent's window, at most once per 10 min per agent
+  nf="$STATE/$n.notify"
+  if [ -n "$NOTIFY" ] && [ "$(tmux display -p -t "$TMUX_PANE" '#{session_attached}' 2>/dev/null)" = 0 ] \
+     && { [ ! -f "$nf" ] || [ $(( $(date +%s) - $(stat -c %Y "$nf") )) -ge 600 ]; }; then
+    touch "$nf"
+    # shellcheck disable=SC2016  # $1 is expanded by the inner sh
+    setsid -f sh -c "$NOTIFY \"\$1\"" visquad-notify "visquad: $n is waiting - ${raw:0:300}" >/dev/null 2>&1 || true
+  fi
+}
+
+orch() {
+  local backend=claude model= from= prompt cmd=() n=orch text= dir=${VISQUAD_ORCH_DIR:-$PWD}
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --agy) backend=agy; n=orch-agy; shift ;;
+      -m) model=${2:?-m: model}; shift 2 ;;
+      --from) from=${2:?--from: session id or name}; shift 2 ;;
+      *) echo "visquad orch: unknown argument $1" >&2; exit 1 ;;
+    esac
+  done
+  if [ -n "$from" ]; then
+    has "$n" && { echo "visquad orch --from: $n is already running - history is only fed to a new one" >&2; exit 1; }
+    mkdir -p "$HANDOFF"; chat_log "$from" > "$HANDOFF/$n-history.md" || exit 1
+    text="Read all of $HANDOFF/$n-history.md - the conversation of a previous orchestrator session ($from), messages only, no tool calls. Continue where it stopped; re-check its facts, start with visquad ls."
+  fi
+  if ! has "$n"; then
+    prompt="You are the orchestrator. Agents are Claude Code and Antigravity (agy) sessions: in tmux (managed by visquad) and in the desktop app.
+visquad ls - all sessions: the visquad name (tmux), the SendMessage name (or agy · model), status (busy/idle/wait = waiting for a human), context,
+branch, directory, what it waits for or which task it has; locks held are listed at the bottom.
+To write to a Claude agent use SendMessage(to: name from visquad ls / ListAgents). For agy agents (or if SendMessage is unavailable) use visquad send <tmux name>.
+visquad read <name> [N] - the agent's screen. visquad new <dir> [name] -t '<task>'|file [-w] [-m model] [--agy] - a new agent with a task:
+--agy starts the Antigravity CLI (agy) instead of claude; -w gives it its own git worktree on branch wt/<name> (parallel agents do not get in
+each other's way in a shared tree; project memory and data/ are shared); -m sonnet for simple work in claude (or a model from agy models with --agy)
+saves plan limits.
+visquad lock <name> / visquad unlock <name> - a lock, e.g. for a merge into the shared main: one holds it, the others wait.
+visquad ls --md <coordination file> - rewrite the sessions table in it (the <!-- visquad ls --> block).
+Board: visquad board - task cards. Put work on it as a card: visquad card add <id> -c '<condition>' [-c ...] -r <repo>
+[-n dependencies] [-p paths] '<task>'. A condition is a shell command, exit 0 = met (a test, a grep on output, a number
+comparison): a task without a checkable condition is not a task - ask the user. Hand it out with visquad card run <id> [-w] [-m model] [--agy]
+(only a ready one: dependencies done, paths free). The agent moves it to review - the board only accepts it with the conditions
+met; you merge and set visquad card <id> done - the conditions are re-checked in the repo. To wait: visquad park 'visquad card is <id> done'.
+Do not kill sessions (visquad kill) unless the user asks directly.
+visquad ctx <name|self> - context fill; visquad auto <name|self> on [tokens]|off - auto-handoff: at the threshold the
+agent writes $HANDOFF/<name>.md, runs /clear itself and continues. New agents and you already have it on."
+    if [ "$backend" = agy ]; then
+      command -v agy >/dev/null 2>&1 || { echo "visquad orch --agy: no agy in PATH" >&2; exit 1; }
+      mkdir -p "$AGY" "$AGENTS" "$SYSPROMPT"; rm -f "$AGY/$n.json"
+      printf '%s\n' "$prompt" > "$SYSPROMPT/$n"
+      cmd=("${AGY_RUN[@]}"); [ -n "$model" ] && cmd+=(--model "$model")
+      cmd+=(--settings "$(agy_settings "$dir")")
+      tmux new-session -d -s "$n" -c "$dir" "${cmd[@]}"
+      printf '%s\t\tagy\n' "$dir" > "$AGENTS/$n"
+    else
+      cmd=(claude); [ -n "$model" ] && cmd+=(--model "$model")
+      cmd+=(--append-system-prompt "$prompt")
+      tmux new-session -d -s "$n" -c "$dir" "${cmd[@]}"
+    fi
+  fi
+  mkdir -p "$AUTO"; [ -f "$AUTO/$n" ] || echo "$LIMIT" > "$AUTO/$n"
+  [ -z "$text" ] || firstmsg "$n" "$backend" "$text"
+  attach "$n"
+}
+
+case "${1:-}" in
+  "")      tmux ls >/dev/null 2>&1 || { echo "no sessions. visquad new <dir>"; exit 0; }
+           if [ -n "${TMUX:-}" ]; then tmux choose-tree -s; else tmux attach \; choose-tree -s; fi ;;
+  new)     shift; new "$@" ;;
+  ls)      shift; ls_ "$@" ;;
+  a)       attach "${2:?name}" ;;
+  send)    n=${2:?name}; shift 2; has "$n" || { echo "no session: $n" >&2; exit 1; }
+           # human sessions: text typed there looks like the human's own input
+           if human "$n" && [ -z "${VISQUAD_FORCE:-}" ]; then echo "visquad send $n: refused - a human types there. Write to the orchestrator with SendMessage(to: name from visquad ls / ListAgents)." >&2; exit 2; fi
+           put "$n" "$@" ;;
+  read)    tmux capture-pane -p -J -S "-${3:-60}" -t "=${2:?name}:" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' ;;
+  kill)    tmux kill-session -t "=${2:?name}"; rm -f "$STATE/$2" "$AUTO/$2" "$AUTO/$2".{phase,park,int,watch,retry,lock} "$AGENTS/$2" "$TASKS/$2" "$AGY/$2.json" "$SYSPROMPT/$2" ;;
+  auto)    n=$(who "${2:-self}"); mkdir -p "$AUTO"
+           case "${3:-show}" in
+             on)   echo "${4:-$LIMIT}" > "$AUTO/$n"; echo "$n: auto-handoff at ${4:-$LIMIT} tokens" ;;
+             off)  rm -f "$AUTO/$n.phase"; echo off > "$AUTO/$n"; echo "$n: auto-handoff off" ;;
+             show) for f in "$AUTO"/*; do case $f in *.phase|*.int|*.watch|*.retry|*.lock) ;; *.park) echo "$(basename "$f" .park) waits: $(cat "$f")" ;; *) [ -f "$f" ] && echo "$(basename "$f") $(cat "$f")" ;; esac; done ;;
+           esac ;;
+  park)    shift; park "$@" ;;
+  unpark)  rm -f "$AUTO/${2:?name}.park" "$AUTO/$2.int"; echo "$2: wait cancelled" ;;
+  revive)  revive "${2:-}" ;;
+  lock)    shift; lock "$@" ;;
+  inbox)   # the starter's inbox: one line per request from its agents; run it under Monitor - no screen polling
+           k=${2:-$(caller)} || { echo "visquad inbox: could not find my claude/agy - give a key (tmux name or pid<number>)" >&2; exit 1; }
+           mkdir -p "$INBOX"; touch "$INBOX/$k"; echo "visquad inbox: $INBOX/$k" >&2; exec tail -n0 -F "$INBOX/$k" ;;
+  board)   board ;;
+  card)    shift
+           case ${1:-} in
+             add)  shift; card_add "$@" ;;
+             run)  shift; card_run "$@" ;;
+             check) checks "${2:?id}" "$(cdir "$2")" ;;
+             is)   [ "$(field "${2:?id}" status)" = "${3:?status}" ] ;;
+             show) cat "$(cf "${2:?id}")" ;;
+             *)    card_set "$@" ;;
+           esac ;;
+  unlock)  d="$LOCKS/${2:?lock name}"; [ -d "$d" ] || { echo "lock $2 is not taken"; exit 0; }
+           echo "lock $2 released (held by: $(cut -f1 "$d/owner" 2>/dev/null))"; rm -rf "$d" ;;
+  idle)    idle "${2:?name}" ;;
+  ctx)     n=$(who "${2:-self}")
+           if apid "$n" >/dev/null; then
+             tok=$(agy_tokens "$n") || { echo "$n: context not found" >&2; exit 1; }
+           else
+             tr=$(transcript "$n") || { echo "$n: transcript not found" >&2; exit 1; }
+             tok=$(tokens "$tr")
+           fi
+           echo "$n $tok / $(cat "$AUTO/$n" 2>/dev/null || echo off)" ;;
+  _watch)  watch_park "$2" "$3" "$4" ;;
+  _put)    n=$2; shift 2; put "$n" "$@" ;;
+  _keep)   keep "$2" ;;
+  _clear)  autoclear "$2" ;;
+  hook)    # called by Claude Code and Antigravity hooks; outside tmux does nothing and never fails
+           case "${2:-}" in
+             stop)     stop claude || true; exit 0 ;;
+             agy-stop) stop agy || echo '{}'; exit 0 ;;
+             agy-start)
+               in=$(timeout 2 cat 2>/dev/null || true)
+               [ -n "${TMUX_PANE:-}" ] && n=$(tmux display -p -t "$TMUX_PANE" '#S' 2>/dev/null) || { echo '{}'; exit 0; }
+               IFS=$'\t' read -r cwd cid < <(jq -r '[.cwd // "", .conversationId // ""] | @tsv' <<<"$in" 2>/dev/null) || true
+               if [ -n "${cwd:-}" ] && [ -n "${cid:-}" ]; then mkdir -p "$AGENTS"; printf '%s\t%s\tagy\n' "$cwd" "$cid" > "$AGENTS/$n"; fi
+               if [ -f "$SYSPROMPT/$n" ]; then
+                 jq -n --rawfile s "$SYSPROMPT/$n" '{injectSteps:[{systemMessage:{systemMessage:$s}}]}'
+               else
+                 echo '{}'
+               fi
+               exit 0 ;;
+             agy-work)
+               in=$(timeout 2 cat 2>/dev/null || true)
+               if [ -n "${TMUX_PANE:-}" ] && n=$(tmux display -p -t "$TMUX_PANE" '#S' 2>/dev/null); then
+                 mkdir -p "$STATE" "$AGENTS"; printf 'work\n' > "$STATE/$n"
+                 IFS=$'\t' read -r cwd cid < <(jq -r '[.cwd // "", .conversationId // ""] | @tsv' <<<"$in" 2>/dev/null) || true
+                 [ -n "${cwd:-}" ] && [ -n "${cid:-}" ] && printf '%s\t%s\tagy\n' "$cwd" "$cid" > "$AGENTS/$n"
+               fi
+               echo '{}'; exit 0 ;;
+             agy-status)
+               [ -n "${TMUX_PANE:-}" ] || exit 0
+               n=$(tmux display -p -t "$TMUX_PANE" '#S' 2>/dev/null) || exit 0
+               in=$(timeout 2 cat 2>/dev/null || true); [ -n "$in" ] || exit 0
+               mkdir -p "$AGY" "$STATE" "$AGENTS"
+               printf '%s\n' "$in" > "$AGY/$n.json.tmp" && mv -f "$AGY/$n.json.tmp" "$AGY/$n.json"
+               IFS=$'\t' read -r st cid cwd < <(jq -r '[.agent_state // "", .conversation_id // "", .cwd // ""] | @tsv' <<<"$in" 2>/dev/null) || exit 0
+               [ -n "$cwd" ] && [ -n "$cid" ] && printf '%s\t%s\tagy\n' "$cwd" "$cid" > "$AGENTS/$n"
+               prev=$(cat "$STATE/$n" 2>/dev/null || true)
+               case $st in
+                 working|tool_use) printf 'work\n' > "$STATE/$n" ;;
+                 reviewing)
+                   printf 'wait\n' > "$STATE/$n"
+                   if [ "$prev" != wait ]; then
+                     notify-send -a visquad "$n is waiting for you" 2>/dev/null || true
+                     wait_alert "$n" "needs a confirmation in agy"
+                   fi ;;
+                 idle)
+                   case $prev in work|wait) printf 'done\n' > "$STATE/$n" ;; esac ;;
+               esac
+               exit 0 ;;
+           esac
+           [ -n "${TMUX_PANE:-}" ] || exit 0
+           n=$(tmux display -p -t "$TMUX_PANE" '#S' 2>/dev/null) || exit 0
+           in=$(timeout 2 cat 2>/dev/null || true)
+           mkdir -p "$STATE"
+           if [ "${2:-}" = end ]; then
+             # exited on purpose (/exit, Ctrl-D) - do not revive; a machine shutdown never gets here
+             case "$(jq -r '.reason // empty' <<<"$in" 2>/dev/null)" in prompt_input_exit|logout) rm -f "$AGENTS/$n" "$TASKS/$n" ;; esac
+             exit 0
+           fi
+           # the idle notification arrives after Stop: do not overwrite done
+           if [ "${2:-}" = wait ] && [ "$(cat "$STATE/$n" 2>/dev/null)" = done ]; then exit 0; fi
+           printf '%s\n' "${2:-}" > "$STATE/$n"
+           if [ "${2:-}" = wait ]; then
+             notify-send -a visquad "$n is waiting for you" 2>/dev/null || true
+             if [ "$(jq -r '.notification_type // empty' <<<"$in" 2>/dev/null)" != idle_prompt ]; then
+               wait_alert "$n" "$(jq -r '.message // "needs an answer"' <<<"$in" 2>/dev/null)"
+             fi
+           fi ;;
+  orch)    shift; orch "$@" ;;
+  -h|--help|help) usage ;;
+  *)       usage; exit 1 ;;
+esac

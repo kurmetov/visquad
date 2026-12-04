@@ -1,0 +1,13 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -yq tmux jq shellcheck
+      - run: bash -n visquad && sh -n install.sh
+      - run: shellcheck -S error visquad install.sh
+      - run: sh test/board.sh
+      - run: bash test/agy.sh
+      - run: bash test/put.sh
