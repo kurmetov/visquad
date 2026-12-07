@@ -28,19 +28,23 @@ visquad park '<condition>' [sec]  (from inside an agent) handoff written -> /cle
                               the condition (shell, exit 0) holds; visquad unpark <name> cancels
 visquad revive [--parked]     after a reboot, bring back agents whose tmux sessions are gone, with their conversation
                               (claude --resume / agy --resume); parked ones come back with their condition watcher
-visquad lock <name> [sec]     take a lock (waits up to sec, default 1800); visquad unlock <name> releases it
+visquad lock <name> [sec]     take a lock: a first-come queue, waits up to sec (default 1800, 0 = no limit);
+                              visquad unlock <name> releases it
 visquad inbox [key]           inbox: an agent started by visquad new is stuck on a permission prompt or question (run under Monitor)
 visquad orch [--agy] [-m model] [--from <id|name>]  orchestrator in $VISQUAD_ORCH_DIR or the current directory: claude
                               (session orch), with --agy Antigravity (orch-agy); --from feeds it the conversation of a
                               previous Claude session (cli or desktop) as its first task
-visquad board                 board: task cards by column, who holds them, what blocks them
+visquad board [--repo dir] [--compact]
+                              board: task cards by column, who holds them, what blocks them; --repo: only cards of that
+                              repo (a worktree counts as its repo), --compact: without done
 visquad card add <id> -c '<command>' [-c ...] [-r repo] [-n id,id] [-p path,path] <task|file>
                               add a card. -c is a done condition: a shell command, exit 0 = met; at least one is
                               required. -n: cards it depends on (must be done), -p: repo paths it touches (two taken
                               cards with nested paths cannot run together)
 visquad card run <id> [-w] [-m model] [--agy]  hand a ready card to a new agent (visquad new <repo> <id> -t ...)
 visquad card check <id>       run the conditions in the agent's directory (output in cards/<id>.log)
-visquad card <id> <todo|taken|review|done|failed> [result]   move a card; result = hash and a line. review only
+visquad card <id> <todo|taken|review|done|failed> [result]   move a card; result = hash and a line. taken makes the
+                              calling agent the owner (unless the previous one is alive). review only
                               if the conditions pass in the agent's directory, done only if they pass in the repo (after merge)
 visquad card is <id> <status>  exit 0 if so (for visquad park); visquad card show <id> prints the whole card
 Detach without killing: Ctrl-b d
@@ -254,6 +258,14 @@ stop() {
       cwd=$(jq -r '.cwd // empty' <<<"$in")
       if p=$(cpid "$n"); then cwd=$(jq -r .cwd "$SESS/$p.json"); fi
       printf '%s\t%s\n' "$cwd" "$(basename "$tr" .jsonl)" > "$AGENTS/$n"
+    fi
+  fi
+  # ended a turn holding a taken card (a background wait finished and it stopped silently): one nudge per stop, not in park/handoff
+  if [ "$active" != true ] && [ ! -f "$AUTO/$n.park" ] && [ ! -f "$AUTO/$n.phase" ]; then
+    h=$(owned "$n" | paste -sd ' ' -)
+    if [ -n "$h" ]; then
+      jq -cn --arg d "$bdec" --arg r "You hold the taken card $h and your turn ended. If the work is not finished, continue; done: visquad card check and visquad card <id> review '<hash> <result>'; impossible: visquad card <id> failed '<why>'; a long wait: visquad park. If you are waiting for a background job or a human's answer, end the turn with one line." '{decision:$d,reason:$r}'
+      return 0
     fi
   fi
   # human sessions: on by default until visquad auto <name> off
@@ -506,8 +518,12 @@ rows() {
 }
 
 locks() {
-  local d
-  for d in "$LOCKS"/*/; do [ -d "$d" ] || continue; printf 'lock %s: %s\n' "$(basename "$d")" "$(tr '\t' ' ' < "$d/owner" 2>/dev/null)"; done
+  local d f q
+  for d in "$LOCKS"/*/; do
+    [ -d "$d" ] || continue
+    q=; for f in "$LOCKS/.queue/$(basename "$d")"/*; do [ -f "$f" ] && kill -0 "${f##*.}" 2>/dev/null && q="$q $(cut -f1 "$f")"; done
+    printf 'lock %s: %s%s\n' "$(basename "$d")" "$(tr '\t' ' ' < "$d/owner" 2>/dev/null)" "${q:+; queue:$q}"
+  done
 }
 
 ls_() {
@@ -552,15 +568,20 @@ me() {
 }
 
 lock() {
-  local n=${1:?lock name} w=${2:-1800} t0 h hp
-  mkdir -p "$LOCKS"; t0=$(date +%s)
-  until mkdir "$LOCKS/$n" 2>/dev/null; do
+  local n=${1:?lock name} w=${2:-1800} t0 h hp q tk f
+  # first come, first served: only the first live waiter takes it - without this agents wrote their own while-queues
+  q="$LOCKS/.queue/$n"; mkdir -p "$q"; t0=$(date +%s)
+  tk="$q/$(date +%s%N).$$"; me > "$tk"; trap 'rm -f "$tk"' EXIT
+  while :; do
+    for f in "$q"/*; do kill -0 "${f##*.}" 2>/dev/null && break; rm -f "$f"; done
+    [ "$f" = "$tk" ] && mkdir "$LOCKS/$n" 2>/dev/null && break
     h= hp=; IFS=$'\t' read -r h hp _ 2>/dev/null < "$LOCKS/$n/owner" || true
     # the holder died without releasing the lock
     if [ -n "${hp:-}" ] && ! kill -0 "$hp" 2>/dev/null; then echo "lock $n: holder $h (pid $hp) is dead - releasing" >&2; rm -rf "$LOCKS/$n"; continue; fi
-    [ $(( $(date +%s) - t0 )) -lt "$w" ] || { echo "lock $n held by ${h:-?} since $(stat -c %y "$LOCKS/$n" | cut -c1-16) - gave up waiting" >&2; exit 1; }
-    sleep 5
+    [ "$w" = 0 ] || [ $(( $(date +%s) - t0 )) -lt "$w" ] || { echo "lock $n: gave up waiting (held by ${h:-?}, first in the queue: $(cut -f1 "$f"))" >&2; exit 1; }
+    sleep 2
   done
+  rm -f "$tk"; trap - EXIT
   printf '%s\t%s\n' "$(me)" "$(date '+%F %T')" > "$LOCKS/$n/owner"
   echo "lock $n taken; release it: visquad unlock $n"
 }
@@ -570,6 +591,21 @@ cf() { printf '%s/%s.md' "$CARDS" "$1"; }
 field() { sed -n "/^---\$/q; s/^$2: //p" "$(cf "$1")" 2>/dev/null || true; }
 setf() { K=$2 V=${3//$'\n'/ } perl -pi -e 'if (!$h) { $h = /^---$/; s/^\Q$ENV{K}\E: .*/$ENV{K}: $ENV{V}/ }' "$(cf "$1")"; }
 text_of() { sed '1,/^---$/d' "$(cf "$1")"; }
+
+# the card's owner is alive: a tmux session or pid<number> (claude outside tmux)
+alive() { case $1 in -|'') return 1 ;; pid*) kill -0 "${1#pid}" 2>/dev/null ;; *) has "$1" ;; esac; }
+# cards taken by agent $1
+owned() {
+  local f id
+  for f in "$CARDS"/*.md; do
+    [ -f "$f" ] || continue; id=$(basename "$f" .md)
+    [ "$(field "$id" status)" = taken ] && [ "$(field "$id" owner)" = "$1" ] && echo "$id"
+  done; return 0
+}
+# repo root of dir $1: for a worktree, the main repo (cards are added with -r on it)
+repo_root() {
+  local d; d=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && realpath "$(dirname "$d")" || realpath "$1"
+}
 
 # what blocks taking a card; empty = ready
 # shortcut: paths are compared as prefixes, not globs; a card without -p overlaps with nothing
@@ -628,7 +664,9 @@ card_set() {
   case $s in
     review) checks "$id" "$(cdir "$id")" || { echo "$id: not review - conditions not met" >&2; exit 1; } ;;
     done)   checks "$id" "$(field "$id" repo)" || { echo "$id: not done - conditions not met in the repo (merged?)" >&2; exit 1; } ;;
-    todo|taken|failed) ;;
+    todo|failed) ;;
+    # taken by hand (not via card run): the calling agent is the owner, or the board cannot find its session
+    taken) alive "$(field "$id" owner)" || setf "$id" owner "$(caller || echo -)" ;;
     *) echo "status: todo|taken|review|done|failed" >&2; exit 1 ;;
   esac
   setf "$id" status "$s"; [ -z "${3:-}" ] || setf "$id" result "$3"
@@ -658,19 +696,32 @@ Do not change the conditions; if a condition is wrong or the task is impossible 
 }
 
 board() {
-  local f id s info o
+  local f id s info o t top= cols='taken review todo failed done'
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --repo) top=$(repo_root "${2:?--repo: dir}"); shift 2 ;;
+      --compact) cols='taken review todo failed'; shift ;;
+      *) echo "visquad board: unknown argument $1" >&2; exit 1 ;;
+    esac
+  done
   ls "$CARDS"/*.md >/dev/null 2>&1 || { echo "no cards: visquad card add <id> <task>"; return; }
-  for s in taken review todo failed done; do
+  for s in $cols; do
     for f in "$CARDS"/*.md; do
       id=$(basename "$f" .md); [ "$(field "$id" status)" = "$s" ] || continue
+      [ -z "$top" ] || case "$(field "$id" repo)/" in "$top"/*) ;; *) continue ;; esac
       case $s in
         todo)  info=$(blocker "$id" | paste -sd ';' -); info=${info:-ready} ;;
         taken) o=$(field "$id" owner)
-               if has "$o"; then case $(cat "$STATE/$o" 2>/dev/null) in work) info="$o working" ;; wait) info="$o waiting for a human" ;; *) info="$o idle" ;; esac
+               if has "$o"; then
+                 t=$(( ($(date +%s) - $(stat -c %Y "$STATE/$o" 2>/dev/null || date +%s)) / 60 ))
+                 case $(cat "$STATE/$o" 2>/dev/null) in work) info="$o working" ;; wait) info="$o waiting for a human $t min" ;; *) info="$o idle $t min" ;; esac
+               elif alive "$o"; then info="$o working (outside tmux)"
                else info="$o: no session"; fi ;;
         *)     info=$(field "$id" result) ;;
       esac
-      printf '%s\t%s\t%s\t%s\n' "$s" "$id" "$info" "$(text_of "$id" | head -1 | cut -c1-70)"
+      # column pads to the longest cell: one long result used to blow the board up to tens of KB
+      t=$(text_of "$id" | head -1)
+      printf '%s\t%s\t%s\t%s\n' "$s" "$id" "${info:0:80}" "${t:0:70}"
     done
   done | column -t -s $'\t'
 }
@@ -757,7 +808,7 @@ visquad read <name> [N] - the agent's screen. visquad new <dir> [name] -t '<task
 --agy starts the Antigravity CLI (agy) instead of claude; -w gives it its own git worktree on branch wt/<name> (parallel agents do not get in
 each other's way in a shared tree; project memory and data/ are shared); -m sonnet for simple work in claude (or a model from agy models with --agy)
 saves plan limits.
-visquad lock <name> / visquad unlock <name> - a lock, e.g. for a merge into the shared main: one holds it, the others wait.
+visquad lock <name> / visquad unlock <name> - a lock, e.g. for a merge into the shared main: one holds it, the others wait in order.
 visquad ls --md <coordination file> - rewrite the sessions table in it (the <!-- visquad ls --> block).
 Board: visquad board - task cards. Put work on it as a card: visquad card add <id> -c '<condition>' [-c ...] -r <repo>
 [-n dependencies] [-p paths] '<task>'. A condition is a shell command, exit 0 = met (a test, a grep on output, a number
@@ -811,7 +862,7 @@ case "${1:-}" in
   inbox)   # the starter's inbox: one line per request from its agents; run it under Monitor - no screen polling
            k=${2:-$(caller)} || { echo "visquad inbox: could not find my claude/agy - give a key (tmux name or pid<number>)" >&2; exit 1; }
            mkdir -p "$INBOX"; touch "$INBOX/$k"; echo "visquad inbox: $INBOX/$k" >&2; exec tail -n0 -F "$INBOX/$k" ;;
-  board)   board ;;
+  board)   shift; board "$@" ;;
   card)    shift
            case ${1:-} in
              add)  shift; card_add "$@" ;;

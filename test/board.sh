@@ -36,4 +36,46 @@ grep -q '^\$ grep -q 42 base.ok' "$VISQUAD_STATE/cards/base.log" || fail "no con
 "$tp" card show base | grep -q '^shared part$' || fail "text mangled"
 "$tp" board | grep -q '^todo  *top .*ready' || fail "top not ready after done"
 "$tp" card base wat 2>/dev/null && fail "bad status accepted"
+
+# a long result does not blow up the board; --repo: only its repo (also from its worktree), --compact: without done
+"$tp" card top done "$(printf 'x%.0s' $(seq 5000))" >/dev/null
+"$tp" board | awk 'length > 300 { exit 1 }' || fail "a long result blew up the board lines"
+other=$TMP/other; mkdir -p "$other"
+"$tp" card add alien -r "$other" -c true 'another repo' >/dev/null
+"$tp" board | grep -q alien || fail "alien missing from the full board"
+"$tp" board --repo "$repo" | grep -q alien && fail "--repo showed another repo"
+"$tp" board --repo "$repo" | grep -q '^done  *base' || fail "--repo lost its own cards"
+git -C "$repo" init -q && git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m i
+git -C "$repo" worktree add -q "$repo/.claude/worktrees/w" 2>/dev/null
+"$tp" board --repo "$repo/.claude/worktrees/w" | grep -q '^done  *base' || fail "--repo from a worktree missed the repo"
+"$tp" board --compact | grep -q '^done' && fail "--compact showed done"
+
+# taken by hand: the owner is the calling claude (here the pid of this test, like claude outside tmux)
+mkdir -p "$TMP/home/.claude/sessions"; echo '{}' > "$TMP/home/.claude/sessions/$$.json"
+HOME=$TMP/home "$tp" card free taken >/dev/null
+"$tp" card show free | grep -q "^owner: pid$$\$" || fail "taken did not record the owner"
+"$tp" board | grep -q "^taken  *free  *pid$$ working" || fail "the board does not see a live owner"
+
+# Stop hook: an agent holding a taken card ended its turn - one nudge; not with stop_hook_active, not when parked
+tmux new-session -d -s nud 'sleep 60'; pane=$(tmux display -p -t nud '#{pane_id}')
+"$tp" card add nud -r "$repo" -c true 'nudge' >/dev/null && "$tp" card nud taken >/dev/null
+sed -i 's/^owner: .*/owner: nud/' "$VISQUAD_STATE/cards/nud.md"
+echo '{}' | TMUX_PANE=$pane "$tp" hook stop | grep -q '"decision":"block".*nud' || fail "no nudge with a taken card"
+[ -z "$(echo '{"stop_hook_active":true}' | TMUX_PANE=$pane "$tp" hook stop)" ] || fail "nudge loop"
+mkdir -p "$VISQUAD_STATE/auto"; echo true > "$VISQUAD_STATE/auto/nud.park"
+[ -z "$(echo '{}' | TMUX_PANE=$pane "$tp" hook stop)" ] || fail "nudge while parked"
+tmux kill-server
+
+# lock: a first-come queue, 0 = no limit, the limit expires
+"$tp" lock q >/dev/null
+"$tp" lock q 0 > "$TMP/a.out" 2>&1 & a=$!
+sleep 1
+"$tp" lock q 0 > "$TMP/b.out" 2>&1 & b=$!
+sleep 1
+"$tp" lock q 1 2>/dev/null && fail "lock taken while held"
+"$tp" unlock q >/dev/null
+wait $a || fail "the first in the queue did not take the lock"
+kill -0 $b 2>/dev/null || fail "the second jumped the queue"
+"$tp" unlock q >/dev/null; wait $b || fail "the second did not take it after the first"
+"$tp" unlock q >/dev/null
 echo ok

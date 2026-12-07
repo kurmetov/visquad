@@ -79,12 +79,14 @@ four sections and end the turn with the line "handoff ready": without the sectio
 ## Shared step: lock
 
 ```
-visquad lock merge     # waits by itself if taken (up to 30 min); a dead holder's lock is released
+visquad lock merge     # waits by itself if taken (up to 30 min), first come first served; a dead holder's lock is released
 ...merge into the shared main, push...
 visquad unlock merge   # right after
 ```
 
 The same goes for any step where two agents get in each other's way (`visquad lock deploy`). Never bypass a held lock.
+A long queue (a GPU for hours): `visquad lock gpu 0 && <run>; visquad unlock gpu` in the background - `0` waits with no
+limit, whoever queued first takes it; do not write your own while-queues over the locks directory. `visquad ls` shows the queue.
 
 ## After a reboot
 

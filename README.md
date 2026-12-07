@@ -114,10 +114,10 @@ visquad park 'visquad card is parser done'
 | `visquad park '<cond>' [sec]` | from inside an agent: clear after this turn, wake when `<cond>` exits 0 (checked every `sec`, default 300) |
 | `visquad unpark <name>` | cancel a park |
 | `visquad revive [--parked]` | after a reboot, restart agents whose sessions are gone, resuming their conversations |
-| `visquad lock <name> [sec]` / `visquad unlock <name>` | a simple cross-agent lock (e.g. `merge`); a dead holder's lock is released |
+| `visquad lock <name> [sec]` / `visquad unlock <name>` | a cross-agent lock (e.g. `merge`) with a first-come queue; `0` waits with no limit; a dead holder's lock is released |
 | `visquad inbox [key]` | stream of "my agent is stuck on a prompt/question" lines for the agent that started them |
 | `visquad orch [--agy] [-m model] [--from <id\|name>]` | start/attach the orchestrator (`orch` or `orch-agy`); `--from` feeds it a previous Claude conversation |
-| `visquad board` | cards by column, who holds them, what blocks them |
+| `visquad board [--repo dir] [--compact]` | cards by column, who holds them, what blocks them; `--repo` only that repo, `--compact` without done |
 | `visquad card add <id> -c '<cmd>' [-c ...] [-r repo] [-n id,id] [-p path,path] <task\|file>` | add a card; `-n` dependencies, `-p` paths it touches (overlapping taken cards block each other) |
 | `visquad card run <id> [-w] [-m model] [--agy]` | hand a ready card to a new agent named `<id>` |
 | `visquad card check <id>` | run its conditions in the agent's directory |

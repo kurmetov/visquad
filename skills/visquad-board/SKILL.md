@@ -10,7 +10,8 @@ it, not the agent. `review` does not accept a card until the conditions pass in 
 re-checks them in the repo after the merge.
 
 ```
-visquad board                                    # columns: taken / review / todo / failed / done, what blocks a start
+visquad board [--repo .] [--compact]             # columns: taken / review / todo / failed / done, what blocks a start;
+                                                 # --repo: only this repo, --compact: without done
 visquad card add <id> -r <repo> -c '<condition>' [-c ...] [-n id,id] [-p path,path] '<task>'|file
 visquad card check <id>                          # run the conditions, output in ~/.cache/visquad/cards/<id>.log
 visquad card run <id> [-w] [-m model] [--agy]   # hand to a new agent (only a ready one: -n done, -p free)
@@ -49,6 +50,8 @@ Bad -> good:
 
 ## If you are the agent on a card
 
+- Took a card yourself (`visquad card <id> taken`, not via `card run`): you are recorded as the owner, the board shows your session.
+- Ended a turn while the card is still `taken`: the Stop hook reminds you once - finish, hand in, `failed` or `visquad park`.
 - The conditions are your finish line. Do not change them and do not edit what they read as a reference.
 - Check as you go: `visquad card check <id>`; the output of failing commands is in `~/.cache/visquad/cards/<id>.log`.
 - Passed — commit and `visquad card <id> review '<hash> <summary line>'`.
