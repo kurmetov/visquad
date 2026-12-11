@@ -52,7 +52,7 @@ git -C "$TMP/repo" init -q -b main
 out=$("$tp" new "$TMP/repo" demo --agy -m gemini-4-neon-high)
 [ "$out" = demo ] || fail "visquad new returned \"$out\" instead of demo"
 [ -S "$SOCK" ] || fail "visquad did not use the private tmux socket $SOCK"
-for i in $(seq 20); do [ -f "$VISQUAD_STATE/agy/demo.json" ] && break; sleep 0.2; done
+for _ in $(seq 20); do [ -f "$VISQUAD_STATE/agy/demo.json" ] && break; sleep 0.2; done
 [ -f "$VISQUAD_STATE/agy/demo.json" ] || fail "statusLine did not write agy/demo.json"
 grep -qx -- '--model' "$MOCK_AGY_LOG" && grep -qx 'gemini-4-neon-high' "$MOCK_AGY_LOG" || fail "--model not passed to agy"
 grep -q "$TMP/repo" "$MOCK_AGY_LOG" || fail "trustedWorkspaces lacks repo"
@@ -63,7 +63,7 @@ row=$("$tp" ls --tsv | grep '^demo	') || fail "demo missing from ls --tsv"
 [ "$(awk -F'\t' '{print NF}' <<<"$row")" = 7 ] || fail "not 7 columns: $row"
 grep -q $'^demo\tagy · Gemini 4 Neon (High)\tidle\t50k\tmain\t' <<<"$row" || fail "unexpected ls row: $row"
 ctx=$("$tp" ctx demo)
-[ "$ctx" = "demo 50000 / 150000" ] || fail "ctx: \"$ctx\""
+[ "$ctx" = "demo 50000 / 200000" ] || fail "ctx: \"$ctx\""
 
 # 3. reviewing -> wait + parent's inbox
 pane=$(T list-panes -t =demo: -F '#{pane_id}')
@@ -87,7 +87,7 @@ res=$(TMUX_PANE=$pane "$tp" hook agy-start <<<'{"cwd":"'"$TMP/repo"'","conversat
 res=$("$tp" hook agy-stop <<<'{}')
 [ "$res" = '{}' ] || fail "agy-stop outside tmux: \"$res\""
 tr="$TMP/transcript.jsonl"
-printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":100000,"cache_read_tokens":60000}' > "$tr"
+printf '%s\n' '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":150000,"cache_read_tokens":60000}' > "$tr"
 res=$(TMUX_PANE=$pane "$tp" hook agy-stop <<<"{\"cwd\":\"$TMP/repo\",\"conversationId\":\"cid-2222\",\"transcriptPath\":\"$tr\",\"continuationActive\":false}")
 [ "$(jq -r .decision <<<"$res")" = continue ] || fail "agy-stop did not ask for a handoff: $res"
 [ -f "$VISQUAD_STATE/auto/demo.phase" ] || fail "no auto/demo.phase"
@@ -110,7 +110,7 @@ res=$(TMUX_PANE=$pane "$tp" hook agy-stop <<<"{\"cwd\":\"$TMP/repo\",\"conversat
 printf '%s\t%s\tagy\n' "$TMP/repo" "cid-9999" > "$VISQUAD_STATE/agents/revdemo"
 : > "$MOCK_AGY_LOG"
 "$tp" revive | grep -q 'revdemo: revived (agy) with conversation cid-9999' || fail "revive did not start agy"
-for i in $(seq 20); do [ -s "$MOCK_AGY_LOG" ] && break; sleep 0.2; done
+for _ in $(seq 20); do [ -s "$MOCK_AGY_LOG" ] && break; sleep 0.2; done
 grep -qx -- '--resume' "$MOCK_AGY_LOG" && grep -qx 'cid-9999' "$MOCK_AGY_LOG" || fail "revive did not pass --resume cid-9999"
 
 # 8. visquad card run --agy
