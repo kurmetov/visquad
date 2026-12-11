@@ -110,7 +110,8 @@ visquad park 'visquad card is parser done'
 | `visquad read <name> [N]` | last N lines of its screen |
 | `visquad kill <name>` | kill the session and forget it |
 | `visquad ctx [name\|self]` | tokens currently in its context |
-| `visquad auto [name\|self] [on [tokens]\|off]` | auto-handoff at a token threshold (default 150000; on for agents started by visquad) |
+| `visquad auto [name\|self] [on\|ask [tokens]\|off]` | auto-handoff at a token threshold (default 150000; on for agents started by visquad, ask in human sessions: the orchestrator asks the human and clears only on their yes) |
+| `visquad clear [self]` | from inside a session, after the human's yes: handoff written, clear after this turn and continue |
 | `visquad park '<cond>' [sec]` | from inside an agent: clear after this turn, wake when `<cond>` exits 0 (checked every `sec`, default 300) |
 | `visquad unpark <name>` | cancel a park |
 | `visquad revive [--parked]` | after a reboot, restart agents whose sessions are gone, resuming their conversations |
@@ -130,7 +131,7 @@ visquad park 'visquad card is parser done'
 |---|---|---|
 | `VISQUAD_STATE` | `~/.cache/visquad` | state directory |
 | `VISQUAD_NOTIFY` | unset | command (may include arguments) run with the message appended as its last argument when an agent nobody is looking at waits for a human (at most once per 10 min per agent), e.g. `ntfy publish mytopic` |
-| `VISQUAD_HUMAN_SESSIONS` | `orch\|orch-agy` | extended regex (anchored) of tmux sessions where a human types: `send` refuses them, `park` refuses them, auto-handoff is on by default there |
+| `VISQUAD_HUMAN_SESSIONS` | `orch\|orch-agy` | extended regex (anchored) of tmux sessions where a human types: `send` refuses them, `park` refuses them, auto-handoff asks the human there by default |
 | `VISQUAD_ORCH_DIR` | current directory | where `visquad orch` starts |
 | `VISQUAD_FORCE` | unset | let `visquad send` type into a human session anyway |
 

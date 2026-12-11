@@ -21,8 +21,10 @@ visquad read <name> [N]       last N lines of the agent's screen (default 60)
 visquad kill <name>           kill the session (and forget it: revive will not bring it back)
 visquad hook <work|wait|done|stop|end|agy-start|agy-work|agy-stop|agy-status>
                               record agent status (called by Claude Code and Antigravity hooks)
-visquad auto [name|self] [on [tokens]|off]  auto-handoff: when the context fills up the agent writes a
-                              handoff, runs /clear itself and continues (default threshold 150000)
+visquad auto [name|self] [on|ask [tokens]|off]  auto-handoff at the threshold (default 150000): on - the agent
+                              writes a handoff, runs /clear itself and continues; ask - the default in human sessions
+                              (orchestrator): it asks the human once, /clear only after their "yes"
+visquad clear [self]          (from inside a session, on the human's "yes") handoff written -> /clear after this turn
 visquad ctx [name|self]       how many tokens are in the agent's context now
 visquad park '<condition>' [sec]  (from inside an agent) handoff written -> /clear after this turn, wake up when
                               the condition (shell, exit 0) holds; visquad unpark <name> cancels
@@ -268,11 +270,12 @@ stop() {
       return 0
     fi
   fi
-  # human sessions: on by default until visquad auto <name> off
+  # human sessions: ask by default (the human says yes to each /clear) until visquad auto <name> on|off
   if ! lim=$(cat "$AUTO/$n" 2>/dev/null); then
-    if human "$n"; then lim=$LIMIT; else stop_ok; return 0; fi
+    if human "$n"; then lim="ask $LIMIT"; else stop_ok; return 0; fi
   fi
   [ "$lim" != off ] || { stop_ok; return 0; }
+  ask=; case $lim in ask*) ask=1; lim=${lim#ask}; lim=${lim// /}; lim=${lim:-$LIMIT} ;; esac
   ph="$AUTO/$n.phase"; ho="$HANDOFF/$n.md"
   if [ -f "$ph" ]; then
     if [ "$ho" -nt "$ph" ]; then
@@ -298,7 +301,14 @@ stop() {
   if [ -f "$tr" ]; then tok=$(tokens "$tr" 2>/dev/null || true)
   elif [ "$mode" = agy ]; then tok=$(agy_tokens "$n" 2>/dev/null || true)
   else tok=; fi
-  [ -n "${tok:-}" ] && [ "$tok" -ge "$lim" ] || { stop_ok; return 0; }
+  [ -n "${tok:-}" ] && [ "$tok" -ge "$lim" ] || { rm -f "$AUTO/$n.asked"; stop_ok; return 0; }
+  if [ -n "$ask" ]; then
+    # ask once per crossing of the threshold; again after a clear
+    { [ "$active" != true ] && [ ! -f "$AUTO/$n.asked" ]; } || { stop_ok; return 0; }
+    touch "$AUTO/$n.asked"
+    jq -n --arg d "$bdec" --arg r "Context $tok tokens, threshold $lim (visquad auto ask). Do not /clear and do not write a handoff yourself. End the turn with one line to the human: \"context $tok - write a handoff and /clear?\". If they say yes - overwrite $ho with the sections ## Goal (the user's rules verbatim), ## Done (hashes), ## In progress (background jobs with IDs/PIDs and where their output goes, who you wait for), ## Next, then as the last action of the turn run visquad clear self. If they say to do it yourself from now on - visquad auto self on (no more questions)." '{decision:$d,reason:$r}'
+    return 0
+  fi
   mkdir -p "$HANDOFF"; touch "$ph"
   # a handoff was written recently (the clear failed or a new message came in) — do not rewrite it
   if [ -f "$ho" ] && [ $(( $(date +%s) - $(stat -c %Y "$ho") )) -lt 1800 ]; then
@@ -306,6 +316,14 @@ stop() {
     return 0
   fi
   jq -n --arg d "$bdec" --arg r "Auto-handoff (visquad auto): $tok tokens in context, threshold $lim. Do not continue the task now. Overwrite $ho with a handoff to yourself, with exactly these sections: ## Goal - the goal and the user's rules (verbatim where it matters); ## Done - commits, hashes; ## In progress - background jobs with IDs/PIDs and where their output goes, who and what you are waiting for (agents, subscriptions, questions to the user); ## Next - the next step. Then end the turn with the line \"handoff ready\". After that the context is cleared and you continue from this file." '{decision:$d,reason:$r}'
+}
+
+# handoff fresh (younger than $2 s) and with every section, otherwise what is missing
+ho_bad() {
+  local ho="$HANDOFF/$1.md" h
+  [ -f "$ho" ] && [ $(( $(date +%s) - $(stat -c %Y "$ho") )) -lt "$2" ] || { echo "no fresh $ho"; return 0; }
+  for h in Goal Done 'In progress' Next; do grep -q "^## $h" "$ho" || { echo "$ho lacks \"## $h\""; return 0; }; done
+  return 1
 }
 
 # auto-clear after a handoff: one per agent (flock) — two in parallel typed /clear/clear, it went out as text,
@@ -319,7 +337,7 @@ autoclear() {
   if [ -z "$s1" ] || [ "$s1" = "$s0" ]; then
     notify-send -a visquad "$n: /clear did not work, auto-clear cancelled" 2>/dev/null || true; exit 0
   fi
-  idle "$n"
+  rm -f "$AUTO/$n.asked"; idle "$n"
   put "$n" "Context cleared automatically (visquad auto). Read $ho - it is a handoff from yourself - and continue where you stopped. Background jobs and notification subscriptions of the previous context will no longer wake you: check them yourself from what is written there."
 }
 sid() {
@@ -445,7 +463,7 @@ new() {
   fi
   # the starter learns when the agent stops on a permission prompt or question (visquad hook wait -> visquad inbox)
   p=$(caller) && { mkdir -p "$PARENT"; echo "$p" > "$PARENT/$name"; }
-  mkdir -p "$AUTO"; echo "$LIMIT" > "$AUTO/$name"
+  mkdir -p "$AUTO"; if human "$name"; then echo "ask $LIMIT"; else echo "$LIMIT"; fi > "$AUTO/$name"
   echo "$name"
   [ -n "$task" ] || return 0
   if [ -f "$task" ]; then text=$(cat "$task"); else text=$task; fi
@@ -816,8 +834,9 @@ comparison): a task without a checkable condition is not a task - ask the user. 
 (only a ready one: dependencies done, paths free). The agent moves it to review - the board only accepts it with the conditions
 met; you merge and set visquad card <id> done - the conditions are re-checked in the repo. To wait: visquad park 'visquad card is <id> done'.
 Do not kill sessions (visquad kill) unless the user asks directly.
-visquad ctx <name|self> - context fill; visquad auto <name|self> on [tokens]|off - auto-handoff: at the threshold the
-agent writes $HANDOFF/<name>.md, runs /clear itself and continues. New agents and you already have it on."
+visquad ctx <name|self> - context fill; visquad auto <name|self> on|ask [tokens]|off - auto-handoff: at the threshold the
+agent writes $HANDOFF/<name>.md, runs /clear itself and continues (on - agents from visquad new). You have ask: at the
+threshold the hook tells you to ask the user; /clear only on their yes (visquad clear self), \"do it yourself\" - visquad auto self on."
     if [ "$backend" = agy ]; then
       command -v agy >/dev/null 2>&1 || { echo "visquad orch --agy: no agy in PATH" >&2; exit 1; }
       mkdir -p "$AGY" "$AGENTS" "$SYSPROMPT"; rm -f "$AGY/$n.json"
@@ -832,7 +851,7 @@ agent writes $HANDOFF/<name>.md, runs /clear itself and continues. New agents an
       tmux new-session -d -s "$n" -c "$dir" "${cmd[@]}"
     fi
   fi
-  mkdir -p "$AUTO"; [ -f "$AUTO/$n" ] || echo "$LIMIT" > "$AUTO/$n"
+  mkdir -p "$AUTO"; [ -f "$AUTO/$n" ] || echo "ask $LIMIT" > "$AUTO/$n"
   [ -z "$text" ] || firstmsg "$n" "$backend" "$text"
   attach "$n"
 }
@@ -851,10 +870,13 @@ case "${1:-}" in
   kill)    tmux kill-session -t "=${2:?name}"; rm -f "$STATE/$2" "$AUTO/$2" "$AUTO/$2".{phase,park,int,watch,retry,lock} "$AGENTS/$2" "$TASKS/$2" "$AGY/$2.json" "$SYSPROMPT/$2" ;;
   auto)    n=$(who "${2:-self}"); mkdir -p "$AUTO"
            case "${3:-show}" in
-             on)   echo "${4:-$LIMIT}" > "$AUTO/$n"; echo "$n: auto-handoff at ${4:-$LIMIT} tokens" ;;
+             on)   rm -f "$AUTO/$n.asked"; echo "${4:-$LIMIT}" > "$AUTO/$n"; echo "$n: auto-handoff at ${4:-$LIMIT} tokens, on its own" ;;
+             ask)  rm -f "$AUTO/$n.phase"; echo "ask ${4:-$LIMIT}" > "$AUTO/$n"; echo "$n: at ${4:-$LIMIT} tokens - a question to the human, /clear on their yes" ;;
              off)  rm -f "$AUTO/$n.phase"; echo off > "$AUTO/$n"; echo "$n: auto-handoff off" ;;
-             show) for f in "$AUTO"/*; do case $f in *.phase|*.int|*.watch|*.retry|*.lock) ;; *.park) echo "$(basename "$f" .park) waits: $(cat "$f")" ;; *) [ -f "$f" ] && echo "$(basename "$f") $(cat "$f")" ;; esac; done ;;
+             show) for f in "$AUTO"/*; do case $f in *.phase|*.int|*.watch|*.retry|*.lock|*.asked) ;; *.park) echo "$(basename "$f" .park) waits: $(cat "$f")" ;; *) [ -f "$f" ] && echo "$(basename "$f") $(cat "$f")" ;; esac; done ;;
            esac ;;
+  clear)   n=$(who "${2:-self}"); miss=$(ho_bad "$n" 900) && { echo "visquad clear: $miss - write the handoff first" >&2; exit 1; }
+           setsid -f "$SELF" _clear "$n" >/dev/null 2>&1; echo "$n: /clear after this turn, then continue from $HANDOFF/$n.md" ;;
   park)    shift; park "$@" ;;
   unpark)  rm -f "$AUTO/${2:?name}.park" "$AUTO/$2.int"; echo "$2: wait cancelled" ;;
   revive)  revive "${2:-}" ;;

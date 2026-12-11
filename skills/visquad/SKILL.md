@@ -76,6 +76,11 @@ Background jobs and subscriptions of the old context will not wake you — write
 If a hook asks for an auto-handoff (context near the threshold, `visquad auto`), write the handoff with the same
 four sections and end the turn with the line "handoff ready": without the sections `/clear` will not happen.
 
+In a human session (the orchestrator, `VISQUAD_HUMAN_SESSIONS`) the default is `ask`: at the threshold the hook tells
+you to ask the human in one line. `/clear` only after their "yes": the handoff with the same sections, then as the last
+action of the turn `visquad clear self`. They say "do it yourself" or run the command - `visquad auto <name|self> on`;
+back to asking - `visquad auto <name> ask`.
+
 ## Shared step: lock
 
 ```
