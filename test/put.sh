@@ -11,7 +11,7 @@ tmux new-session -d -s "$T" "cat > $H/out"
 tmux choose-tree -t "=$T:"
 [ "$(tmux display -p -t "=$T:" '#{pane_in_mode}')" = 1 ] || fail "pane is not in a mode"
 eval "$(sed -n '/^put() {/,/^}/p' "$vq")"
-put "$T" "hello"; command sleep 0.5
+put "$T" "hello"; env sleep 0.5
 grep -q hello "$H/out" || fail "text did not arrive"
 [ "$(tmux display -p -t "=$T:" '#{pane_in_mode}')" = 0 ] || fail "mode not left"
 eval "$(sed -n '/^in_turn() /p;/^idle() {/,/^}/p' "$vq")"

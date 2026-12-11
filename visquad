@@ -440,7 +440,9 @@ watching() { [ -f "$AUTO/$1.watch" ] && kill -0 "$(cat "$AUTO/$1.watch")" 2>/dev
 # stop the park watcher of $1 (only if that pid is still our watcher, not a reused pid)
 unwatch() {
   local w; w=$(cat "$AUTO/$1.watch" 2>/dev/null || true)
-  if [ -n "$w" ] && ps -o args= -p "$w" 2>/dev/null | grep -qF "_watch $1 "; then kill "$w" 2>/dev/null || true; fi
+  if [ -n "$w" ] && ps -o args= -p "$w" 2>/dev/null | grep -qF "_watch $1 "; then
+    kill -- -"$w" 2>/dev/null || kill "$w" 2>/dev/null || true
+  fi
   rm -f "$AUTO/$1.watch"
 }
 
@@ -1031,7 +1033,7 @@ case "${1:-}" in
   a)       attach "${2:?name}" ;;
   send)    n=${2:?name}; shift 2; has "$n" || { echo "no session: $n" >&2; exit 1; }
            # human sessions: text typed there looks like the human's own input
-           if human "$n" && [ -z "${VISQUAD_FORCE:-}" ]; then echo "visquad send $n: refused - a human types there. Write to the orchestrator with SendMessage(to: name from visquad ls / ListAgents)." >&2; exit 2; fi
+           if human "$n" && [ -z "${VISQUAD_FORCE:-}" ]; then echo "visquad send $n: refused - a human types there. Use visquad msg $n '<text>' (or SendMessage for Claude)." >&2; exit 2; fi
            put "$n" "$@" ;;
   read)    tmux capture-pane -p -J -S "-${3:-60}" -t "=${2:?name}:" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' ;;
   kill)    safe_name "${2:?name}"; tmux kill-session -t "=$2" 2>/dev/null || true; unwatch "$2"

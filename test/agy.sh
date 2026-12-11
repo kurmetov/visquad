@@ -56,7 +56,7 @@ for _ in $(seq 20); do [ -f "$VISQUAD_STATE/agy/demo.json" ] && break; sleep 0.2
 [ -f "$VISQUAD_STATE/agy/demo.json" ] || fail "statusLine did not write agy/demo.json"
 grep -qx -- '--model' "$MOCK_AGY_LOG" && grep -qx 'gemini-4-neon-high' "$MOCK_AGY_LOG" || fail "--model not passed to agy"
 grep -q "$TMP/repo" "$MOCK_AGY_LOG" || fail "trustedWorkspaces lacks repo"
-grep -q $'\tagy$' "$VISQUAD_STATE/agents/demo" || fail "agents/demo not marked as agy"
+[ "$(cut -f3 "$VISQUAD_STATE/agents/demo")" = agy ] || fail "agents/demo not marked as agy"
 
 # 2. visquad ls --tsv and visquad ctx
 row=$("$tp" ls --tsv | grep '^demo	') || fail "demo missing from ls --tsv"
@@ -118,7 +118,7 @@ grep -qx -- '--resume' "$MOCK_AGY_LOG" && grep -qx 'cid-9999' "$MOCK_AGY_LOG" ||
 "$tp" card run c1 --agy >/dev/null
 T has-session -t =c1 2>/dev/null || fail "card run --agy did not start session c1"
 "$tp" card is c1 taken || fail "card c1 not taken"
-grep -q $'\tagy$' "$VISQUAD_STATE/agents/c1" || fail "card run --agy did not mark c1 as agy"
+[ "$(cut -f3 "$VISQUAD_STATE/agents/c1")" = agy ] || fail "card run --agy did not mark c1 as agy"
 
 # 9. human sessions (VISQUAD_HUMAN_SESSIONS, default orch|orch-agy) refuse typed input
 T new-session -d -s orch sleep 300

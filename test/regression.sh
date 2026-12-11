@@ -283,10 +283,12 @@ mkdir -p "$VISQUAD_STATE/agents" "$VISQUAD_STATE/auto" "$VISQUAD_STATE/parent" "
 printf '%s\tsid-dead\tclaude\n' "$TMP/repo" > "$VISQUAD_STATE/agents/deadbot"
 touch "$VISQUAD_STATE/auto/deadbot.asked" "$VISQUAD_STATE/deadbot.notify" \
       "$VISQUAD_STATE/parent/deadbot" "$VISQUAD_STATE/inbox/deadbot"
-sleep 300 &
-dead_wpid=$!
+echo false > "$VISQUAD_STATE/auto/deadbot.park"
+setsid -f "$tp" _watch deadbot 60 0 >/dev/null 2>&1
+for _ in $(seq 20); do [ -s "$VISQUAD_STATE/auto/deadbot.watch" ] && break; sleep 0.1; done
+dead_wpid=$(cat "$VISQUAD_STATE/auto/deadbot.watch" 2>/dev/null || true)
+[ -n "$dead_wpid" ] || fail "8: _watch did not write deadbot.watch"
 extra_pids+=("$dead_wpid")
-echo "$dead_wpid" > "$VISQUAD_STATE/auto/deadbot.watch"
 
 "$tp" kill deadbot >/dev/null || fail "8: kill on dead session returned non-zero"
 [ ! -e "$VISQUAD_STATE/agents/deadbot" ] || fail "8: agents/deadbot survived kill"
