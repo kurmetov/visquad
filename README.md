@@ -37,7 +37,7 @@ the agent writes a handoff note to itself and runs `visquad park '<shell conditi
 turn ends its context is cleared (`/clear`), a watcher polls the condition, and when it exits 0 the agent is woken
 up with "read your handoff and continue". Hours of waiting cost nothing, and the next turn starts from a short,
 deliberate summary instead of a stale cache. The same mechanism (`visquad auto`) asks an agent for a handoff and
-clears it automatically when its context passes a token threshold.
+clears it automatically when its context passes a token threshold (200k by default).
 
 ## Requirements
 
@@ -58,10 +58,11 @@ git clone https://github.com/kurmetov/visquad && cd visquad
 `install.sh` is idempotent (re-run it to update) and does exactly this:
 
 - copies `visquad` to `~/.local/bin/visquad` (make sure it is on your `PATH`);
-- installs two Claude Code skills, `visquad` and `visquad-board`, into `~/.claude/skills/`;
+- installs two skills, `visquad` and `visquad-board`, into `~/.claude/skills/` (and `~/.gemini/antigravity/skills/` if `~/.gemini` exists);
 - adds hooks to `~/.claude/settings.json`: `Stop`, `UserPromptSubmit`, `Notification`, `SessionEnd` -> `visquad hook ...`;
 - adds hooks to `~/.gemini/config/hooks.json` for `agy`: `SessionStart`, `PreInvocation`, `Stop`;
-- if systemd user units are available, installs and enables `visquad-revive.service`.
+- if systemd user units are available, installs and enables `visquad-revive.service` with the `PATH` of the shell
+  that ran `install.sh` (so `claude`/`agy` are found after a reboot).
 
 The hooks do nothing outside tmux and never fail a turn.
 
@@ -108,15 +109,17 @@ visquad park 'visquad card is parser done'
 | `visquad a <name>` | attach |
 | `visquad send <name> <text>` | type text + Enter into an agent (refused for human sessions) |
 | `visquad read <name> [N]` | last N lines of its screen |
-| `visquad kill <name>` | kill the session and forget it |
+| `visquad kill <name>` | kill the session and forget it (also cleans up after a session that is already gone) |
+| `visquad msg <to> <text\|file>` | leave a message in `<to>`'s inbox: any session, any model, human sessions too; nothing is typed into a window. Text over 2 KB or 4 lines goes to a file under `inbox/blobs/`, the inbox line carries a preview and its path |
+| `visquad ask <thread> [-b claude\|agy\|--agy] [-m model] [-d dir] <prompt\|file>` | a headless question to `claude -p` / `agy` that keeps a conversation per thread (`threads/<thread>`), prints the answer; `--ls` lists threads, `--rm <thread>` forgets one |
 | `visquad ctx [name\|self]` | tokens currently in its context |
-| `visquad auto [name\|self] [on\|ask [tokens]\|off]` | auto-handoff at a token threshold (default 150000; on for agents started by visquad, ask in human sessions: the orchestrator asks the human and clears only on their yes) |
+| `visquad auto [name\|self] [on [tokens]\|ask [tokens]\|off\|<tokens>\|+<tokens>]` | auto-handoff at a token threshold (default 200000; tokens as `350000` or `350k`). `on` (agents started by visquad): the agent writes a handoff, clears and continues. `ask` (human sessions): a tmux message, `notify-send` and an inbox line, no model turn spent; the human runs `/clear` or raises the threshold. `<tokens>` / `+<tokens>` set / raise the threshold keeping the mode, e.g. `visquad auto orch +100k` |
 | `visquad clear [self]` | from inside a session, after the human's yes: handoff written, clear after this turn and continue |
 | `visquad park '<cond>' [sec]` | from inside an agent: clear after this turn, wake when `<cond>` exits 0 (checked every `sec`, default 300) |
 | `visquad unpark <name>` | cancel a park |
 | `visquad revive [--parked]` | after a reboot, restart agents whose sessions are gone, resuming their conversations |
-| `visquad lock <name> [sec]` / `visquad unlock <name>` | a cross-agent lock (e.g. `merge`) with a first-come queue; `0` waits with no limit; a dead holder's lock is released |
-| `visquad inbox [key]` | stream of "my agent is stuck on a prompt/question" lines for the agent that started them |
+| `visquad lock <name> [sec]` / `visquad unlock [--force] <name>` | a cross-agent lock (e.g. `merge`) with a first-come queue; `0` waits with no limit; a dead holder's lock is released; only the holder unlocks unless `--force` |
+| `visquad inbox [--dump] [key]` | stream of messages (`visquad msg`) and "my agent is stuck on a prompt/question" lines; `--dump` prints what is there and exits |
 | `visquad orch [--agy] [-m model] [--from <id\|name>]` | start/attach the orchestrator (`orch` or `orch-agy`); `--from` feeds it a previous Claude conversation |
 | `visquad board [--repo dir] [--compact]` | cards by column, who holds them, what blocks them; `--repo` only that repo, `--compact` without done |
 | `visquad card add <id> -c '<cmd>' [-c ...] [-r repo] [-n id,id] [-p path,path] <task\|file>` | add a card; `-n` dependencies, `-p` paths it touches (overlapping taken cards block each other) |
@@ -134,6 +137,7 @@ visquad park 'visquad card is parser done'
 | `VISQUAD_HUMAN_SESSIONS` | `orch\|orch-agy` | extended regex (anchored) of tmux sessions where a human types: `send` refuses them, `park` refuses them, auto-handoff asks the human there by default |
 | `VISQUAD_ORCH_DIR` | current directory | where `visquad orch` starts |
 | `VISQUAD_FORCE` | unset | let `visquad send` type into a human session anyway |
+| `VISQUAD_FROM_MAX_KB` | `60` | `orch --from` keeps only the last N KB of the previous conversation |
 
 ## How it knows what agents are doing
 
@@ -158,8 +162,8 @@ If a Claude Code or agy update breaks one of these, `visquad ls` shows wrong sta
 
 ## Safety notes
 
-- visquad types into tmux panes. It never types into sessions matching `VISQUAD_HUMAN_SESSIONS`, and `park`
-  refuses to clear them. Add your own interactive sessions to that regex.
+- visquad types into tmux panes. It never types into sessions matching `VISQUAD_HUMAN_SESSIONS` (they get inbox
+  lines instead: `visquad msg`, stuck-agent alerts), and `park` refuses to clear them. Add your own interactive sessions to that regex.
 - `visquad kill` only kills the named session. Nothing in visquad kills the tmux server.
 - Card conditions and park conditions are arbitrary shell run as you. Treat them like any script you run.
 - The tests use a private tmux socket under a temporary directory and never touch your running tmux server.

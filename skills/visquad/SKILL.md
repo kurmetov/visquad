@@ -56,9 +56,15 @@ An agent in a worktree starts with `--add-dir` on the symlinked directories (`da
 
 - An agent with a name in `visquad ls` — `SendMessage` (the answer comes by itself). Reports to the orchestrator —
   also `SendMessage`.
+- `visquad msg <name> '<text>'|file` — a line in its inbox, nothing typed into a window: works for any model and
+  for human sessions (`orch`, `orch-agy`). Long text goes to a file, the line carries its path. Read your own:
+  `visquad inbox --dump` (or `visquad inbox` under Monitor to be woken by new lines).
 - `visquad send <session> '<text>'` — type into its window; `visquad read <session> [N]` — its screen.
   Never type into `orch`, `orch-agy` or sessions where a human sits (`VISQUAD_HUMAN_SESSIONS`): you would
   interrupt their input. `visquad send` refuses them.
+- `visquad ask <thread> [--agy] [-m model] [-d dir] '<question>'|file` — a headless second opinion from `claude -p` or
+  `agy` that remembers the thread (ask again with the same thread name to continue); prints the answer.
+  `visquad ask --ls`, `visquad ask --rm <thread>`.
 
 ## Long waits: park
 
@@ -76,10 +82,11 @@ Background jobs and subscriptions of the old context will not wake you — write
 If a hook asks for an auto-handoff (context near the threshold, `visquad auto`), write the handoff with the same
 four sections and end the turn with the line "handoff ready": without the sections `/clear` will not happen.
 
-In a human session (the orchestrator, `VISQUAD_HUMAN_SESSIONS`) the default is `ask`: at the threshold the hook tells
-you to ask the human in one line. `/clear` only after their "yes": the handoff with the same sections, then as the last
-action of the turn `visquad clear self`. They say "do it yourself" or run the command - `visquad auto <name|self> on`;
-back to asking - `visquad auto <name> ask`.
+The threshold is 200000 tokens by default. In a human session (the orchestrator, `VISQUAD_HUMAN_SESSIONS`) the default
+is `ask`: at the threshold the human gets a tmux message, a desktop notification and an inbox line — no turn of yours.
+If they ask you to clear: the handoff with the same sections, then as the last action of the turn `visquad clear self`.
+To raise the threshold keeping the mode: `visquad auto <name|self> +100k` (or a value: `350k`). "Do it yourself" -
+`visquad auto <name|self> on`; back to notifications - `visquad auto <name> ask`.
 
 ## Shared step: lock
 
@@ -90,6 +97,8 @@ visquad unlock merge   # right after
 ```
 
 The same goes for any step where two agents get in each other's way (`visquad lock deploy`). Never bypass a held lock.
+Only the holder can unlock (a dead holder's lock is released by itself); `visquad unlock --force <name>` only when the
+user tells you to.
 A long queue (a GPU for hours): `visquad lock gpu 0 && <run>; visquad unlock gpu` in the background - `0` waits with no
 limit, whoever queued first takes it; do not write your own while-queues over the locks directory. `visquad ls` shows the queue.
 

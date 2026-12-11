@@ -51,7 +51,9 @@ Bad -> good:
 ## If you are the agent on a card
 
 - Took a card yourself (`visquad card <id> taken`, not via `card run`): you are recorded as the owner, the board shows your session.
+  It is refused while another live agent owns the card. `visquad card <id> todo` returns it to the pool (owner and directory cleared).
 - Ended a turn while the card is still `taken`: the Stop hook reminds you once - finish, hand in, `failed` or `visquad park`.
+- Card ids are plain names (letters, digits, `_.-`); `add`, `run`, `check`, `is`, `show` are reserved.
 - The conditions are your finish line. Do not change them and do not edit what they read as a reference.
 - Check as you go: `visquad card check <id>`; the output of failing commands is in `~/.cache/visquad/cards/<id>.log`.
 - Passed — commit and `visquad card <id> review '<hash> <summary line>'`.

@@ -10,12 +10,18 @@ mkdir -p "$bin" "$(dirname "$settings")" "$(dirname "$agy_hooks")"
 install -m 755 "$here/visquad" "$bin/visquad.new" && mv -f "$bin/visquad.new" "$bin/visquad"
 for name in visquad visquad-board; do
   install -D -m 644 "$here/skills/$name/SKILL.md" "$HOME/.claude/skills/$name/SKILL.md"
-  [ -d "$HOME/.gemini/config/plugins/migrated-settings/skills" ] && install -D -m 644 "$here/skills/$name/SKILL.md" "$HOME/.gemini/config/plugins/migrated-settings/skills/$name/SKILL.md"
+  if [ -d "$HOME/.gemini" ]; then install -D -m 644 "$here/skills/$name/SKILL.md" "$HOME/.gemini/antigravity/skills/$name/SKILL.md"; fi
 done
 unit=
 if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   unit=$HOME/.config/systemd/user; mkdir -p "$unit"
-  install -m 644 "$here/visquad-revive.service" "$unit/visquad-revive.service"
+  # the unit gets this shell's PATH: claude/agy installed by npm, nvm, ~/.bun... are found after a reboot too
+  path=$PATH; case ":$path:" in *":$bin:"*) ;; *) path=$bin:$path ;; esac
+  while IFS= read -r l; do
+    case $l in Environment=PATH=*) l="Environment=PATH=$(printf '%s' "$path" | sed 's/%/%%/g')" ;; esac
+    printf '%s\n' "$l"
+  done < "$here/visquad-revive.service" > "$unit/visquad-revive.service"
+  chmod 644 "$unit/visquad-revive.service"
   systemctl --user daemon-reload && systemctl --user enable --quiet visquad-revive.service
 fi
 [ -f "$settings" ] || echo '{}' > "$settings"
